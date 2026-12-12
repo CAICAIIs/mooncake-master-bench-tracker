@@ -843,7 +843,12 @@ class TestPipeline(unittest.TestCase):
                     self.assertIn("preserved backup", str(ctx.exception))
                 baks5 = list((repo / "history").glob(".history.jsonl.bak-*"))
                 self.assertEqual(len(baks5), 1)
-                self.assertTrue(baks5[0].read_bytes().startswith(b"X"))
+                if read_state["mutated"]:
+                    # Fallback path (macOS / non-lease FS): caught in-place rewrite during hash2 via fstat
+                    self.assertTrue(baks5[0].read_bytes().startswith(b"X"))
+                else:
+                    # Linux F_SETLEASE(F_WRLCK) caught the open fd even BEFORE hash2 started!
+                    self.assertIn("another open fd", str(ctx.exception))
                 baks5[0].unlink()
             finally:
                 orig_rw.close()
