@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""Isolated post-gate telemetry (RSS, Prometheus metrics, eviction logs) and
+rootless 99Hz SIGPROF CPU hotspot profiling + interactive Diff FlameGraph SVG.
+"""
+
+from __future__ import annotations
+
+import bisect
+import html
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import threading
+import time
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+SUBSYSTEM_RULES: list[tuple[str, list[str]]] = [
+    (
+        "Route / Hash / Table",
+        [
+            "_Hash_bytes",
+            "_Hashtable",
+            "_Node_iterator",
+            "unordered_map",
+            "unordered_set",
+            "ObjectRoute",
+            "KeySlot",
+            "SlotHandle",
+            "SegmentRoute",
+            "wyhash",
+            "xxh",
+            "absl::",
+            "ankerl::",
+            "flat_hash",
+            "_Prime_rehash",
+        ],
+    ),
+    (
+        "Locking & Synchronization",
+        [
+            "pthread_rwlock",
+            "pthread_mutex",
+            "__GI___futex",
+            "futex",
+            "shared_mutex",
+            "unique_lock",
+            "shared_lock",
+            "__lll_lock",
+            "__lll_unlock",
+            "spin_lock",
+            "std::mutex",
+        ],
+    ),
+    (
+        "Eviction",
+        [
+            "eviction::",
+            "Evictor",
+            "BatchEvict",
+            "EvictionIndex",
+            "Reclaimer",
+            "Evict",
+        ],
+    ),
+    (
+        "Allocator & Placement",
+        [
+            "AllocateReplicas",
+            "AllocationStrategy",
+            "AllocateForRequest",
+            "FilterForFabric",
+            "OffsetAllocator",
+            "BufferAllocator",
+            "AllocatorManager",
+        ],
+    ),
+    (
+        "Write Path (PutStart/PutEnd)",
+        [
+            "PutStart",
+            "PutEnd",
+            "PutRevoke",
+            "InsertMetadata",
+            "AllocateAndInsertMetadata",
+            "BatchPutStart",
+            "BatchPutEnd",
+        ],
+    ),
+    (
+        "Read & Exist Path (Exist/Get/Lease)",
+        [
+            "ExistKey",
+            "BatchExistKey",
+            "GetReplicaList",
+            "BatchGetReplicaList",
+            "GrantReadLease",
+            "ReadExistence",
+            "MetadataAccessor",
+        ],
+    ),
+    (
+        "Serialization (struct_pack)",
+        [
+            "struct_pack",
+            "deserialize",
+            "serialize",
+            "unpacker",
+            "packer",
+        ],
+    ),
+    (
+        "RPC & Coroutine (coro_rpc/asio)",
+        [
+            "coro_rpc",
+            "coro_io",
+            "coro_connection",
+            "execute_coro",
+            "asio::",
+            "async_simple",
+            "_Function_handler",
+            "PooledHandler",
+            "epoll",
+            "sendmsg",
+            "recvmsg",
+            "recv@",
+            "send@",
+            "socket",
+        ],
+    ),
+    (
+        "Metrics & Observability",
+        [
+            "ylt::metric",
+            "MasterMetricManager",
+            "basic_static_counter",
+            "prometheus",
+            "glog",
+            "google::LogMessage",
+        ],
+    ),
+    (
+        "Memory Allocator & MemOps",
+        [
+            "jemalloc",
+            "je_",
+            "malloc",
+            "calloc",
+            "realloc",
+            "free",
+            "operator new",
+            "operator delete",
+            "__memcmp",
+            "__memcpy",
+            "__memmove",
+            "__memset",
+            "__strlen",
+            "memcmp",
+            "memcpy",
+            "memmove",
+            "memset",
+            "~vector",
+            "vector<",
+            "basic_string",
+            "std::string",
+        ],
+    ),
+]
+
+
+def classify_symbol(sym: str) -> str:
+    low = sym.lower()
+    for subsys, needles in SUBSYSTEM_RULES:
+        for needle in needles:
+            if needle.lower() in low:
+                return subsys
+    return "Other / System"
+
+
+def shorten_symbol(sym: str, max_len: int = 86) -> str:
+    # Collapse verbose template arguments while keeping outer class::method legible.
+    s = re.sub(r"std::__cxx11::basic_string<[^>]+>", "std::string", sym)
+    s = re.sub(r"std::vector<([^,>]+),\s*std::allocator<[^>]+>>", r"std::vector<\1>", s)
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 3] + "..."
+
+
+def parse_proc_status_rss(pid: int) -> tuple[int, int]:
+    """Return (vm_rss_bytes, vm_hwm_bytes) from /proc/<pid>/status."""
+    rss = 0
+    hwm = 0
+    try:
+        text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, 0
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                rss = int(parts[1]) * 1024
+        elif line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                hwm = int(parts[1]) * 1024
+    return rss, hwm
+
+
+def scrape_prometheus_metrics(metrics_port: int) -> dict[str, float]:
+    """Scrape Mooncake Master /metrics endpoint into a metric_name -> float dict."""
+    out: dict[str, float] = {}
+    conn = http.client.HTTPConnection("127.0.0.1", metrics_port, timeout=1.0)
+    try:
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+    except OSError:
+        return out
+    finally:
+        conn.close()
+
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        raw_name, raw_val = parts[0], parts[1]
+        # Only capture unlabeled scalar metrics for totals.
+        if "{" in raw_name:
+            continue
+        try:
+            out[raw_name] = float(raw_val)
+        except ValueError:
+            continue
+    return out
+
+
+_GLOG_TS_RE = re.compile(r"^[IWEF](\d{4})\s+(\d{2}:\d{2}:\d{2}\.\d{6})")
+_EVICT_RESULT_RE = re.compile(
+    r"\[EVICT-RESULT\]\s+evicted_count=(\d+),\s+eviction_base=(\d+),\s+"
+    r"actual_evict_ratio=([0-9.eE+-]+),\s+visited=(\d+),\s+moved=(\d+),\s+"
+    r"busy=(\d+),\s+lease_active=(\d+),\s+scanned_slots=(\d+),\s+"
+    r"scan_waves=(\d+),\s+workers=(\d+)"
+)
+
+
+def _parse_glog_ts(line: str) -> float | None:
+    m = _GLOG_TS_RE.match(line)
+    if not m:
+        return None
+    mmdd, hms = m.group(1), m.group(2)
+    try:
+        dt = datetime.strptime(f"2026{mmdd} {hms}", "%Y%m%d %H:%M:%S.%f")
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def parse_eviction_log(log_path: Path) -> dict[str, Any]:
+    if not log_path.is_file():
+        return {
+            "evict_passes": 0,
+            "evict_pass_avg_ms": 0.0,
+            "evict_pass_max_ms": 0.0,
+            "scan_ratio_avg": 0.0,
+            "scan_ratio_max": 0.0,
+            "moved_pct_avg": 0.0,
+            "total_evicted_objects": 0,
+        }
+    start_ts: float | None = None
+    durations_ms: list[float] = []
+    scan_ratios: list[float] = []
+    moved_pcts: list[float] = []
+    total_evicted = 0
+    passes = 0
+
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "[EVICT-TRIGGER]" in line or "[EVICT-WORKERS]" in line:
+            ts = _parse_glog_ts(line)
+            if ts is not None and (start_ts is None or "[EVICT-TRIGGER]" in line):
+                start_ts = ts
+            continue
+        m = _EVICT_RESULT_RE.search(line)
+        if m:
+            passes += 1
+            evicted = int(m.group(1))
+            visited = int(m.group(4))
+            moved = int(m.group(5))
+            total_evicted += evicted
+            if evicted > 0:
+                scan_ratios.append(visited / evicted)
+            if visited > 0:
+                moved_pcts.append(moved / visited * 100.0)
+            end_ts = _parse_glog_ts(line)
+            if start_ts is not None and end_ts is not None and end_ts >= start_ts:
+                dur = (end_ts - start_ts) * 1000.0
+                if dur < 600_000.0:
+                    durations_ms.append(dur)
+            start_ts = None
+
+    return {
+        "evict_passes": passes,
+        "evict_pass_avg_ms": round(sum(durations_ms) / len(durations_ms), 2) if durations_ms else 0.0,
+        "evict_pass_max_ms": round(max(durations_ms), 2) if durations_ms else 0.0,
+        "scan_ratio_avg": round(sum(scan_ratios) / len(scan_ratios), 3) if scan_ratios else 0.0,
+        "scan_ratio_max": round(max(scan_ratios), 3) if scan_ratios else 0.0,
+        "moved_pct_avg": round(sum(moved_pcts) / len(moved_pcts), 2) if moved_pcts else 0.0,
+        "total_evicted_objects": total_evicted,
+    }
+
+
+def _health_ready(metrics_port: int) -> bool:
+    conn = http.client.HTTPConnection("127.0.0.1", metrics_port, timeout=0.5)
+    try:
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
+def _wait_ready(metrics_port: int, proc: subprocess.Popen[Any], timeout_s: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"mooncake_master exited early with code {proc.returncode}")
+        if _health_ready(metrics_port):
+            return
+        time.sleep(0.2)
+    raise RuntimeError(f"mooncake_master did not become ready on metrics port {metrics_port}")
+
+
+def run_observed_pass(
+    master_bin: Path,
+    bench_bin: Path,
+    profile_dir: Path,
+    profile_cfg: dict[str, Any],
+    bench_cfg: dict[str, Any],
+    out_dir: Path,
+    rpc_port: int,
+    metrics_port: int,
+    sampler_so: Path | None = None,
+    amplify_override: int | None = None,
+) -> dict[str, Any]:
+    """Run one standalone Master + bench pass to collect RSS, /metrics,
+    eviction stats, and optional 99Hz SIGPROF call stacks.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    master_log = out_dir / "master.log"
+    bench_log = out_dir / "bench.log"
+    result_file = out_dir / "bench_result.json"
+    sampler_dir = out_dir / "sampler"
+
+    master_cmd = [
+        str(master_bin),
+        f"--rpc_port={rpc_port}",
+        "--rpc_address=127.0.0.1",
+        f"--metrics_port={metrics_port}",
+        "--metrics_host=127.0.0.1",
+        f"--rpc_thread_num={bench_cfg['rpc_threads']}",
+        "--memory_allocator=offset",
+        f"--eviction_high_watermark_ratio={profile_cfg['eviction_high_watermark_ratio']}",
+        f"--eviction_worker_threads={bench_cfg['eviction_worker_threads']}",
+        "--allow_evict_soft_pinned_objects=false",
+    ]
+    numactl = shutil.which("numactl")
+    m_numa = bench_cfg.get("master_numa_node")
+    b_numa = bench_cfg.get("bench_numa_node")
+    if numactl and m_numa is not None:
+        master_cmd = [numactl, f"--cpunodebind={m_numa}", f"--membind={m_numa}", *master_cmd]
+    env = os.environ.copy()
+    if sampler_so is not None and sampler_so.is_file():
+        sampler_dir.mkdir(parents=True, exist_ok=True)
+        for stale in ("done.marker", "samples.bin", "maps.txt"):
+            (sampler_dir / stale).unlink(missing_ok=True)
+        prev_preload = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = f"{sampler_so}:{prev_preload}" if prev_preload else str(sampler_so)
+        env["STACK_SAMPLER_OUT"] = str(sampler_dir)
+        env["STACK_SAMPLER_HZ"] = "99"
+
+    amplify = amplify_override if amplify_override is not None else int(profile_cfg["amplify"])
+    bench_cmd = [
+        str(bench_bin),
+        f"--master=127.0.0.1:{rpc_port}",
+        f"--model={profile_cfg['name']}",
+        f"--profile_dir={profile_dir}",
+        f"--seed={bench_cfg['seed']}",
+        f"--amplify={amplify}",
+        f"--speed={bench_cfg['speed']}",
+        f"--clone_spread_us={bench_cfg['clone_spread_us']}",
+        f"--segment_bytes={profile_cfg['segment_bytes']}",
+        f"--rpc_timeout_ms={bench_cfg['rpc_timeout_ms']}",
+        f"--allow_eviction={'true' if profile_cfg['allow_eviction'] else 'false'}",
+        f"--result_file={result_file}",
+    ]
+    if numactl and b_numa is not None:
+        bench_cmd = [numactl, f"--cpunodebind={b_numa}", f"--membind={b_numa}", *bench_cmd]
+
+    stop_poll = threading.Event()
+    telemetry: dict[str, Any] = {
+        "peak_rss_bytes": 0,
+        "peak_hwm_bytes": 0,
+        "peak_key_count": 0,
+        "peak_util_pct": 0.0,
+        "peak_allocated_bytes": 0,
+        "capacity_bytes": 0,
+        "alloc_fail": 0,
+        "partial_alloc": 0,
+        "samples": 0,
+    }
+
+    with open(master_log, "w", encoding="utf-8") as mlog:
+        mproc = subprocess.Popen(
+            master_cmd,
+            stdout=mlog,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+
+    def _poll_loop() -> None:
+        while not stop_poll.is_set():
+            if mproc.poll() is not None:
+                break
+            rss, hwm = parse_proc_status_rss(mproc.pid)
+            telemetry["peak_rss_bytes"] = max(telemetry["peak_rss_bytes"], rss)
+            telemetry["peak_hwm_bytes"] = max(telemetry["peak_hwm_bytes"], hwm)
+            metrics = scrape_prometheus_metrics(metrics_port)
+            if metrics:
+                telemetry["samples"] += 1
+                keys = int(metrics.get("master_key_count", 0.0))
+                alloc = int(metrics.get("master_allocated_bytes", 0.0))
+                cap = int(metrics.get("master_total_capacity_bytes", 0.0))
+                telemetry["peak_key_count"] = max(telemetry["peak_key_count"], keys)
+                telemetry["peak_allocated_bytes"] = max(telemetry["peak_allocated_bytes"], alloc)
+                telemetry["capacity_bytes"] = max(telemetry["capacity_bytes"], cap)
+                if cap > 0:
+                    telemetry["peak_util_pct"] = max(
+                        telemetry["peak_util_pct"], alloc / cap * 100.0
+                    )
+                telemetry["alloc_fail"] = max(
+                    telemetry["alloc_fail"],
+                    int(metrics.get("master_put_start_alloc_failures_total", 0.0)),
+                )
+                telemetry["partial_alloc"] = max(
+                    telemetry["partial_alloc"],
+                    int(metrics.get("master_put_start_partial_allocations_total", 0.0)),
+                )
+            stop_poll.wait(0.25)
+
+    poll_thread = threading.Thread(target=_poll_loop, daemon=True)
+    try:
+        _wait_ready(metrics_port, mproc, timeout_s=60.0)
+        poll_thread.start()
+        with open(bench_log, "w", encoding="utf-8") as blog:
+            bproc = subprocess.run(
+                bench_cmd,
+                stdout=blog,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        # Final snapshot right at benchmark completion before stopping master.
+        rss, hwm = parse_proc_status_rss(mproc.pid)
+        telemetry["peak_rss_bytes"] = max(telemetry["peak_rss_bytes"], rss)
+        telemetry["peak_hwm_bytes"] = max(telemetry["peak_hwm_bytes"], hwm)
+        final_metrics = scrape_prometheus_metrics(metrics_port)
+        if final_metrics:
+            telemetry["peak_key_count"] = max(
+                telemetry["peak_key_count"], int(final_metrics.get("master_key_count", 0.0))
+            )
+            alloc = int(final_metrics.get("master_allocated_bytes", 0.0))
+            cap = int(final_metrics.get("master_total_capacity_bytes", 0.0))
+            if cap > 0:
+                telemetry["peak_util_pct"] = max(telemetry["peak_util_pct"], alloc / cap * 100.0)
+            telemetry["alloc_fail"] = max(
+                telemetry["alloc_fail"],
+                int(final_metrics.get("master_put_start_alloc_failures_total", 0.0)),
+            )
+            telemetry["partial_alloc"] = max(
+                telemetry["partial_alloc"],
+                int(final_metrics.get("master_put_start_partial_allocations_total", 0.0)),
+            )
+
+        stop_poll.set()
+        poll_thread.join(timeout=2.0)
+
+        # Flush SIGPROF sampler explicitly before terminating master.
+        if sampler_so is not None and sampler_so.is_file() and mproc.poll() is None:
+            try:
+                os.kill(mproc.pid, signal.SIGUSR1)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not (sampler_dir / "done.marker").is_file():
+                    time.sleep(0.05)
+            except ProcessLookupError:
+                pass
+
+        if bproc.returncode != 0:
+            tail = bench_log.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+            raise RuntimeError(
+                f"Observed bench run failed ({bproc.returncode}):\n" + "\n".join(tail)
+            )
+    finally:
+        stop_poll.set()
+        if poll_thread.is_alive():
+            poll_thread.join(timeout=2.0)
+        if mproc.poll() is None:
+            try:
+                os.killpg(mproc.pid, signal.SIGTERM)
+                mproc.wait(timeout=15)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(mproc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                mproc.wait(timeout=5)
+
+    peak_mem = max(telemetry["peak_rss_bytes"], telemetry["peak_hwm_bytes"])
+    peak_keys = telemetry["peak_key_count"]
+    bytes_per_key = round(peak_mem / peak_keys, 1) if peak_keys > 0 else 0.0
+    evict = parse_eviction_log(master_log)
+
+    summary: dict[str, Any] = {
+        "peak_rss_bytes": peak_mem,
+        "peak_rss_gib": round(peak_mem / (1024**3), 3),
+        "peak_key_count": peak_keys,
+        "bytes_per_key": bytes_per_key,
+        "peak_util_pct": round(telemetry["peak_util_pct"], 2),
+        "alloc_fail": telemetry["alloc_fail"],
+        "partial_alloc": telemetry["partial_alloc"],
+        **evict,
+    }
+    if result_file.is_file():
+        summary["bench_result"] = json.loads(result_file.read_text(encoding="utf-8"))
+    if sampler_so is not None and (sampler_dir / "samples.bin").is_file():
+        summary["sampler_dir"] = str(sampler_dir)
+    (out_dir / "telemetry.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Offline Symbolization of SIGPROF Samples + Subsystem Breakdown + Diff SVG
+# ---------------------------------------------------------------------------
+
+
+def _parse_maps(maps_path: Path) -> list[tuple[int, int, int, str]]:
+    """Return sorted list of (start, end, file_offset, pathname) for executable mappings."""
+    mappings: list[tuple[int, int, int, str]] = []
+    if not maps_path.is_file():
+        return mappings
+    for line in maps_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5:
+            continue
+        perms = parts[1]
+        if "x" not in perms:
+            continue
+        start_s, end_s = parts[0].split("-")
+        start = int(start_s, 16)
+        end = int(end_s, 16)
+        offset = int(parts[2], 16)
+        path = parts[5].strip() if len(parts) >= 6 else "[anon]"
+        mappings.append((start, end, offset, path))
+    mappings.sort(key=lambda x: x[0])
+    return mappings
+
+
+def _read_samples_bin(bin_path: Path) -> list[list[int]]:
+    stacks: list[list[int]] = []
+    if not bin_path.is_file():
+        return stacks
+    data = bin_path.read_bytes()
+    pos = 0
+    n = len(data)
+    while pos + 4 <= n:
+        (depth,) = struct.unpack_from("<I", data, pos)
+        pos += 4
+        if depth == 0 or depth > 64 or pos + depth * 8 > n:
+            break
+        pcs = list(struct.unpack_from(f"<{depth}Q", data, pos))
+        pos += depth * 8
+        stacks.append(pcs)
+    return stacks
+
+
+def _elf_is_pie_or_dyn(path: str) -> bool:
+    if path.endswith(".so") or ".so." in path:
+        return True
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(18)
+        if len(hdr) >= 18 and hdr[:4] == b"\x7fELF":
+            e_type = struct.unpack_from("<H", hdr, 16)[0]
+            return e_type == 3  # ET_DYN (PIE or shared object)
+    except OSError:
+        pass
+    return False
+
+
+def _load_nm_symbols(path: str, dynamic: bool = False) -> tuple[list[int], list[int], list[str]]:
+    """Return (addrs, sizes, names) from `nm -C -S --defined-only -n`.
+    Using exact symbol sizes prevents misattributing unexported internal
+    functions in stripped libraries (e.g. libc start_thread) to nearby exports.
+    """
+    cmd = ["nm", "-C", "-S", "--defined-only", "-n"]
+    if dynamic:
+        cmd.insert(1, "-D")
+    cmd.append(path)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [], [], []
+    sym_addrs: list[int] = []
+    sym_sizes: list[int] = []
+    sym_names: list[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            addr_s, size_s, kind, name = parts
+            if kind not in ("t", "T", "w", "W", "u", "i"):
+                continue
+            try:
+                sym_addrs.append(int(addr_s, 16))
+                sym_sizes.append(int(size_s, 16))
+                sym_names.append(name.strip())
+            except ValueError:
+                continue
+        elif len(parts) == 3:
+            addr_s, kind, name = parts
+            if kind not in ("t", "T", "w", "W", "u", "i"):
+                continue
+            try:
+                sym_addrs.append(int(addr_s, 16))
+                sym_sizes.append(0)
+                sym_names.append(name.strip())
+            except ValueError:
+                continue
+    return sym_addrs, sym_sizes, sym_names
+
+
+def _symbolize_module(path: str, rel_addrs: set[int]) -> dict[int, str]:
+    """Fast ELF symbol-table resolution matching Linux perf semantics with exact
+    symbol-size bounds for stripped shared libraries.
+    """
+    resolved: dict[int, str] = {}
+    if not rel_addrs or not os.path.isfile(path):
+        return resolved
+
+    addr_list = sorted(rel_addrs)
+    for dynamic, fallback_dist in ((False, 0x40000), (True, 0x200)):
+        unresolved = [a for a in addr_list if a not in resolved]
+        if not unresolved:
+            break
+        sym_addrs, sym_sizes, sym_names = _load_nm_symbols(path, dynamic=dynamic)
+        if not sym_addrs:
+            continue
+        for addr in unresolved:
+            idx = bisect.bisect_right(sym_addrs, addr) - 1
+            if idx < 0:
+                continue
+            dist = addr - sym_addrs[idx]
+            sz = sym_sizes[idx]
+            if sz > 0:
+                if dist < sz:
+                    resolved[addr] = sym_names[idx]
+            elif dist < fallback_dist:
+                resolved[addr] = sym_names[idx]
+
+    base_name = os.path.basename(path)
+    for addr in addr_list:
+        if addr not in resolved:
+            resolved[addr] = f"[{base_name}]"
+    return resolved
+
+
+def symbolize_sampler_dir(sampler_dir: Path) -> Counter[str]:
+    """Convert raw samples.bin + maps.txt into folded stack counts ('a;b;c' -> count)."""
+    maps = _parse_maps(sampler_dir / "maps.txt")
+    raw_stacks = _read_samples_bin(sampler_dir / "samples.bin")
+    if not maps or not raw_stacks:
+        return Counter()
+
+    starts = [m[0] for m in maps]
+    pie_cache: dict[str, bool] = {}
+
+    def _lookup(pc: int) -> tuple[str, int]:
+        idx = bisect.bisect_right(starts, pc) - 1
+        if idx < 0:
+            return "[unknown]", pc
+        start, end, offset, path = maps[idx]
+        if pc >= end:
+            return "[unknown]", pc
+        if path.startswith("["):
+            return path, 0
+        if path not in pie_cache:
+            pie_cache[path] = _elf_is_pie_or_dyn(path)
+        rel = (pc - start + offset) if pie_cache[path] else pc
+        return path, rel
+
+    by_module: dict[str, set[int]] = defaultdict(set)
+    mapped_stacks: list[list[tuple[str, int]]] = []
+    for pcs in raw_stacks:
+        frames = [_lookup(pc) for pc in pcs]
+        for path, rel in frames:
+            if not path.startswith("["):
+                by_module[path].add(rel)
+        mapped_stacks.append(frames)
+
+    sym_table: dict[tuple[str, int], str] = {}
+    for path, addrs in by_module.items():
+        res = _symbolize_module(path, addrs)
+        for rel, fn in res.items():
+            sym_table[(path, rel)] = fn
+
+    folded: Counter[str] = Counter()
+    for frames in mapped_stacks:
+        # raw pcs are [leaf, caller, ..., root]; folded format is root;...;leaf.
+        names: list[str] = []
+        for path, rel in reversed(frames):
+            if path.startswith("["):
+                name = path
+            else:
+                name = sym_table.get((path, rel), f"[{os.path.basename(path)}]")
+            names.append(shorten_symbol(name.replace(";", ":"), max_len=110))
+        if names:
+            folded[";".join(names)] += 1
+
+    folded_path = sampler_dir / "folded.txt"
+    with open(folded_path, "w", encoding="utf-8") as f:
+        for stack, cnt in folded.most_common():
+            f.write(f"{stack} {cnt}\n")
+    return folded
+
+
+def analyze_folded_pair(
+    base_folded: Counter[str], cur_folded: Counter[str]
+) -> dict[str, Any]:
+    """Compute subsystem breakdown, top self/inclusive hotspots, and A/B deltas."""
+    base_total = sum(base_folded.values())
+    cur_total = sum(cur_folded.values())
+
+    def _stats(folded: Counter[str], total: int) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+        subsys: Counter[str] = Counter()
+        self_cnt: Counter[str] = Counter()
+        inc_cnt: Counter[str] = Counter()
+        if total <= 0:
+            return {}, {}, {}
+        for stack, cnt in folded.items():
+            frames = stack.split(";")
+            leaf = frames[-1]
+            self_cnt[leaf] += cnt
+            subsys[classify_symbol(leaf)] += cnt
+            for fn in set(frames):
+                inc_cnt[fn] += cnt
+        return (
+            {k: v / total * 100.0 for k, v in subsys.items()},
+            {k: v / total * 100.0 for k, v in self_cnt.items()},
+            {k: v / total * 100.0 for k, v in inc_cnt.items()},
+        )
+
+    base_sub, base_self, base_inc = _stats(base_folded, base_total)
+    cur_sub, cur_self, cur_inc = _stats(cur_folded, cur_total)
+
+    all_subsys = sorted(
+        set(base_sub) | set(cur_sub),
+        key=lambda k: cur_sub.get(k, 0.0),
+        reverse=True,
+    )
+    subsystem_rows = [
+        {
+            "subsystem": s,
+            "cur_pct": round(cur_sub.get(s, 0.0), 2),
+            "base_pct": round(base_sub.get(s, 0.0), 2),
+            "delta_pct": round(cur_sub.get(s, 0.0) - base_sub.get(s, 0.0), 2),
+        }
+        for s in all_subsys
+    ]
+
+    top_self = sorted(cur_self.items(), key=lambda x: x[1], reverse=True)[:20]
+    top_self_rows = [
+        {
+            "function": fn,
+            "self_pct": round(pct, 2),
+            "inc_pct": round(cur_inc.get(fn, pct), 2),
+            "delta_self_pct": round(pct - base_self.get(fn, 0.0), 2),
+        }
+        for fn, pct in top_self
+    ]
+
+    # Focus inclusive hotspots on mooncake / coro_rpc / struct_pack / allocator cores.
+    core_inc = [
+        (fn, pct)
+        for fn, pct in cur_inc.items()
+        if any(
+            tok in fn
+            for tok in ("mooncake::", "coro_rpc::", "struct_pack::", "libjemalloc", "eviction::")
+        )
+    ]
+    core_inc.sort(key=lambda x: x[1], reverse=True)
+    top_inc_rows = [
+        {
+            "function": fn,
+            "inc_pct": round(pct, 2),
+            "self_pct": round(cur_self.get(fn, 0.0), 2),
+            "delta_inc_pct": round(pct - base_inc.get(fn, 0.0), 2),
+        }
+        for fn, pct in core_inc[:20]
+    ]
+
+    all_fns = set(base_self) | set(cur_self)
+    deltas = [
+        {
+            "function": fn,
+            "base_pct": round(base_self.get(fn, 0.0), 2),
+            "cur_pct": round(cur_self.get(fn, 0.0), 2),
+            "delta_pct": round(cur_self.get(fn, 0.0) - base_self.get(fn, 0.0), 2),
+        }
+        for fn in all_fns
+    ]
+    top_increases = sorted(
+        [d for d in deltas if d["delta_pct"] > 0.05],
+        key=lambda d: d["delta_pct"],
+        reverse=True,
+    )[:15]
+    top_decreases = sorted(
+        [d for d in deltas if d["delta_pct"] < -0.05],
+        key=lambda d: d["delta_pct"],
+    )[:10]
+
+    return {
+        "base_samples": base_total,
+        "cur_samples": cur_total,
+        "subsystems": subsystem_rows,
+        "top_self": top_self_rows,
+        "top_inclusive": top_inc_rows,
+        "top_increases": top_increases,
+        "top_decreases": top_decreases,
+    }
+
+
+def _diff_color(delta_pct: float) -> str:
+    """Brendan Gregg style diff flamegraph palette: red = hotter, blue = cooler."""
+    if abs(delta_pct) < 0.05:
+        return "rgb(238,238,238)"
+    mag = min(abs(delta_pct) / 5.0, 1.0)
+    shade = int(235 - mag * 155)
+    if delta_pct > 0:
+        return f"rgb(245,{shade},{shade})"
+    return f"rgb({shade},{shade},245)"
+
+
+def render_diff_flamegraph_svg(
+    base_folded: Counter[str],
+    cur_folded: Counter[str],
+    title: str,
+    out_svg: Path,
+    width: int = 1280,
+) -> None:
+    """Render a self-contained interactive Diff FlameGraph SVG (hover + search)."""
+    base_total = max(sum(base_folded.values()), 1)
+    cur_total = max(sum(cur_folded.values()), 1)
+
+    # Build trie of (prefix_tuple) -> [base_pct, cur_pct]
+    node_base: defaultdict[tuple[str, ...], float] = defaultdict(float)
+    node_cur: defaultdict[tuple[str, ...], float] = defaultdict(float)
+    children: defaultdict[tuple[str, ...], set[tuple[str, ...]]] = defaultdict(set)
+
+    for stack, cnt in cur_folded.items():
+        pct = cnt / cur_total * 100.0
+        parts = stack.split(";")
+        prefix: tuple[str, ...] = ()
+        node_cur[prefix] += pct
+        for part in parts:
+            nxt = prefix + (part,)
+            children[prefix].add(nxt)
+            node_cur[nxt] += pct
+            prefix = nxt
+
+    for stack, cnt in base_folded.items():
+        pct = cnt / base_total * 100.0
+        parts = stack.split(";")
+        prefix = ()
+        node_base[prefix] += pct
+        for part in parts:
+            nxt = prefix + (part,)
+            if nxt in node_cur:
+                node_base[nxt] += pct
+            prefix = nxt
+
+    # Lay out rectangles bottom-up.
+    rects: list[tuple[int, float, float, str, float, float]] = []
+    max_depth = 0
+    pad_x = 12.0
+    usable_w = width - 2 * pad_x
+
+    def _walk(node: tuple[str, ...], depth: int, x0: float, w: float) -> None:
+        nonlocal max_depth
+        if depth > max_depth:
+            max_depth = depth
+        cur_p = node_cur.get(node, 0.0)
+        base_p = node_base.get(node, 0.0)
+        label = "all" if not node else node[-1]
+        rects.append((depth, x0, w, label, cur_p, cur_p - base_p))
+
+        kids = sorted(children.get(node, set()), key=lambda k: k[-1])
+        cursor = x0
+        for kid in kids:
+            kid_pct = node_cur.get(kid, 0.0)
+            if kid_pct < 0.15:  # prune tiny <0.15% slivers for crispness
+                continue
+            kw = usable_w * (kid_pct / 100.0)
+            if kw < 1.2:
+                continue
+            _walk(kid, depth + 1, cursor, kw)
+            cursor += kw
+
+    _walk((), 0, pad_x, usable_w)
+
+    row_h = 17
+    top_margin = 52
+    bottom_margin = 28
+    height = top_margin + (max_depth + 2) * row_h + bottom_margin
+
+    svg_lines = [
+        f'<?xml version="1.0" standalone="no"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">',
+        "<style>",
+        "  .frame rect { stroke: #ffffff; stroke-width: 0.5; cursor: pointer; }",
+        "  .frame:hover rect { stroke: #222222; stroke-width: 1.1; }",
+        "  .frame text { font-size: 11px; fill: #1a1a1a; pointer-events: none; }",
+        "  .title { font-size: 15px; font-weight: 700; fill: #111827; }",
+        "  .subtitle { font-size: 11px; fill: #4b5563; }",
+        "  #status { font-size: 12px; fill: #111827; }",
+        "</style>",
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="#fafafa"/>',
+        f'<text class="title" x="{pad_x}" y="22">{html.escape(title)}</text>',
+        f'<text class="subtitle" x="{pad_x}" y="39">'
+        f"Width = current CPU% ({sum(cur_folded.values())} samples) | "
+        f"Color = delta vs base ({sum(base_folded.values())} samples): "
+        f"red = increased, blue = decreased</text>",
+    ]
+
+    for depth, x0, w, label, cur_p, delta_p in rects:
+        y = height - bottom_margin - (depth + 1) * row_h
+        fill = _diff_color(delta_p)
+        sign = "+" if delta_p >= 0 else ""
+        tip = f"{label} — cur {cur_p:.2f}% ({sign}{delta_p:.2f}% vs base)"
+        max_chars = int((w - 6) / 6.6)
+        short = ""
+        if max_chars >= 4:
+            short = label if len(label) <= max_chars else label[: max_chars - 2] + ".."
+        svg_lines.append(
+            f'<g class="frame" data-info="{html.escape(tip, quote=True)}">'
+            f"<title>{html.escape(tip)}</title>"
+            f'<rect x="{x0:.1f}" y="{y:.1f}" width="{w:.1f}" height="{row_h - 1}" rx="1.5" fill="{fill}"/>'
+            + (
+                f'<text x="{x0 + 3:.1f}" y="{y + row_h - 5:.1f}">{html.escape(short)}</text>'
+                if short
+                else ""
+            )
+            + "</g>"
+        )
+
+    svg_lines.extend(
+        [
+            f'<text id="status" x="{pad_x}" y="{height - 8}">Hover any frame to inspect | Click a frame to zoom | Click here to reset zoom</text>',
+            "<script><![CDATA[",
+            f"const padX = {pad_x}, usableW = {usable_w};",
+            "const st = document.getElementById('status');",
+            "const frames = Array.from(document.querySelectorAll('.frame')).map(g => {",
+            "  const r = g.querySelector('rect');",
+            "  const t = g.querySelector('text');",
+            "  return { g, r, t, x: +r.getAttribute('x'), w: +r.getAttribute('width'), y: +r.getAttribute('y'), full: g.dataset.info.split(' — ')[0] };",
+            "});",
+            "function updateView(zx, zw, zy) {",
+            "  const scale = usableW / Math.max(zw, 1);",
+            "  frames.forEach(f => {",
+            "    if (f.y <= zy && (f.x + f.w <= zx + 0.01 || f.x >= zx + zw - 0.01)) { f.g.style.display = 'none'; return; }",
+            "    f.g.style.display = '';",
+            "    const nx = padX + Math.max(0, f.x - zx) * scale;",
+            "    const nx2 = padX + Math.min(zw, f.x + f.w - zx) * scale;",
+            "    const nw = Math.max(0.5, nx2 - nx);",
+            "    f.r.setAttribute('x', nx.toFixed(1));",
+            "    f.r.setAttribute('width', nw.toFixed(1));",
+            "    if (f.t) {",
+            "      f.t.setAttribute('x', (nx + 3).toFixed(1));",
+            "      const mc = Math.floor((nw - 6) / 6.6);",
+            "      f.t.textContent = mc >= 4 ? (f.full.length <= mc ? f.full : f.full.slice(0, mc - 2) + '..') : '';",
+            "    }",
+            "  });",
+            "}",
+            "frames.forEach(f => {",
+            "  f.g.addEventListener('mouseenter', () => { st.textContent = f.g.dataset.info; });",
+            "  f.g.addEventListener('click', () => { updateView(f.x, f.w, f.y); });",
+            "});",
+            "st.style.cursor = 'pointer';",
+            "st.addEventListener('click', () => { updateView(padX, usableW, 1e9); st.textContent = 'Zoom reset. Hover any frame to inspect | Click a frame to zoom'; });",
+            "]]></script>",
+            "</svg>",
+        ]
+    )
+    out_svg.parent.mkdir(parents=True, exist_ok=True)
+    out_svg.write_text("\n".join(svg_lines) + "\n", encoding="utf-8")

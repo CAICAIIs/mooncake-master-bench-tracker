@@ -1,0 +1,804 @@
+{
+  "run": {
+    "run_id": "daily-20261212-170027-f3baa6c5_vs_e6b51fa7",
+    "date": "2026-12-12",
+    "base_date": "2026-12-11",
+    "head_date": "2026-12-12",
+    "month": "2026-12",
+    "timestamp": "2026-12-12T17:00:27",
+    "schedule_mode": "daily",
+    "upstream_repo": "kvcache-ai/Mooncake",
+    "tracker_repo": "CAICAIIs/mooncake-master-bench-tracker",
+    "base_sha": "f3baa6c53461d51038d671a3317f1f6f0e8016e0",
+    "base_short": "f3baa6c5",
+    "head_sha": "e6b51fa73d506b91af3c5ee1973975d238deb0b1",
+    "head_short": "e6b51fa7",
+    "overall_verdict": "pass",
+    "elapsed_seconds": 762.5,
+    "total_commits": 11,
+    "store_commits": [
+      {
+        "sha": "b5e7c879815b694bc5862431e23d895c112516e0",
+        "short_sha": "b5e7c879",
+        "committed_at": "2026-12-11T22:10:16+08:00",
+        "author": "Teng Ma",
+        "subject": "[Store] Remove objects by multiple literal key prefixes (#6103)"
+      },
+      {
+        "sha": "c5a92b45bc43b2b14cfd11b2081f07e5b292df92",
+        "short_sha": "c5a92b45",
+        "committed_at": "2026-12-11T08:25:15+00:00",
+        "author": "Teng Ma",
+        "subject": "[Bugfix] Fix buffer ownership on failed and concurrent registration (#5854)"
+      },
+      {
+        "sha": "51d9d3fe8b2e4e8e7c004dd97adb710ef3798dc8",
+        "short_sha": "51d9d3fe",
+        "committed_at": "2026-12-11T16:18:04+08:00",
+        "author": "Zhewen Li",
+        "subject": "[Store] Optionally pack SSD offload buckets in enqueue order (#5817)"
+      },
+      {
+        "sha": "4ee8cf4a1fc333b6477b989d16b205350753c40b",
+        "short_sha": "4ee8cf4a",
+        "committed_at": "2026-12-11T16:14:02+08:00",
+        "author": "Zhewen Li",
+        "subject": "[Store] Read an owner's LOCAL_DISK batch in bounded chunks (opt-in) (#5825)"
+      }
+    ],
+    "all_commits": [
+      {
+        "sha": "e6b51fa73d506b91af3c5ee1973975d238deb0b1",
+        "short_sha": "e6b51fa7",
+        "committed_at": "2026-12-12T11:51:39+08:00",
+        "author": "CAICAIIs",
+        "subject": "[CI/Build] Ship the TENT runtime in release wheels (#5224)"
+      },
+      {
+        "sha": "b5e7c879815b694bc5862431e23d895c112516e0",
+        "short_sha": "b5e7c879",
+        "committed_at": "2026-12-11T22:10:16+08:00",
+        "author": "Teng Ma",
+        "subject": "[Store] Remove objects by multiple literal key prefixes (#6103)"
+      },
+      {
+        "sha": "314f49baebb6e945ef7bfb72c74a3dc182a2afad",
+        "short_sha": "314f49ba",
+        "committed_at": "2026-12-11T18:42:57+08:00",
+        "author": "Xun Sun",
+        "subject": "[Bugfix][PG] Preserve mirror synchronization during CUDA graph capture (#6332)"
+      },
+      {
+        "sha": "8600855f677fe2548c6f8dac30454a2947645448",
+        "short_sha": "8600855f",
+        "committed_at": "2026-12-11T18:42:34+08:00",
+        "author": "Xun Sun",
+        "subject": "[Mooncake PG] Fix partial regrow of previously used ranks (#6326)"
+      },
+      {
+        "sha": "ebb4dc703813154d759bf7db4d5484a214403465",
+        "short_sha": "ebb4dc70",
+        "committed_at": "2026-12-11T09:34:56+00:00",
+        "author": "Jungjun Hur",
+        "subject": "[Bugfix][Wheel] Reject stale reader-pinned fragments in DataProtoCatalog.publish_append (#6152)"
+      },
+      {
+        "sha": "6e8771bc7482ae25a5ab190580913b98960fa6b9",
+        "short_sha": "6e8771bc",
+        "committed_at": "2026-12-11T17:25:19+08:00",
+        "author": "CAICAIIs",
+        "subject": "[Perf][TransferEngine] Reduce per-slice CPU overhead for small-page Classic RDMA batches (#6180)"
+      },
+      {
+        "sha": "c5a92b45bc43b2b14cfd11b2081f07e5b292df92",
+        "short_sha": "c5a92b45",
+        "committed_at": "2026-12-11T08:25:15+00:00",
+        "author": "Teng Ma",
+        "subject": "[Bugfix] Fix buffer ownership on failed and concurrent registration (#5854)"
+      },
+      {
+        "sha": "947ede238d097e2f7edcfaeaebf38fc657e1d947",
+        "short_sha": "947ede23",
+        "committed_at": "2026-12-11T08:23:15+00:00",
+        "author": "smartssw",
+        "subject": "[Bugfix][Store-RS] Let the local E2E disable RDMA via MC_STORE_RS_ENABLE_RDMA=0 (#6236)"
+      },
+      {
+        "sha": "4a20097e2a60de1bbd866ffae9ecdb098f6368fa",
+        "short_sha": "4a20097e",
+        "committed_at": "2026-12-11T08:22:53+00:00",
+        "author": "reven_spy",
+        "subject": "[Bugfix][Store-RS] Mark reader runtimes storage=false in keyspace isolation tests (#6296)"
+      },
+      {
+        "sha": "51d9d3fe8b2e4e8e7c004dd97adb710ef3798dc8",
+        "short_sha": "51d9d3fe",
+        "committed_at": "2026-12-11T16:18:04+08:00",
+        "author": "Zhewen Li",
+        "subject": "[Store] Optionally pack SSD offload buckets in enqueue order (#5817)"
+      },
+      {
+        "sha": "4ee8cf4a1fc333b6477b989d16b205350753c40b",
+        "short_sha": "4ee8cf4a",
+        "committed_at": "2026-12-11T16:14:02+08:00",
+        "author": "Zhewen Li",
+        "subject": "[Store] Read an owner's LOCAL_DISK batch in bounded chunks (opt-in) (#5825)"
+      }
+    ],
+    "build_summary": "RelWithDebInfo (-O3 -g -fno-omit-frame-pointer -DNDEBUG), jemalloc=ON (base=True, cur=True), rpc_threads=64, speed=0, NUMA pinned (master=node0, bench=node1)",
+    "host_summary": "Linux x86_64 (180 vCPU Intel(R) Xeon(R) Platinum 8457C, 1929 GiB RAM)",
+    "perf_profile": "fast25-toolagent",
+    "profiles": {
+      "fast25-toolagent": {
+        "name": "fast25-toolagent",
+        "amplify": 2,
+        "allow_eviction": true,
+        "verdict": "pass",
+        "base_ops_per_sec": 11211.6,
+        "cur_ops_per_sec": 11244.3,
+        "ops_delta_pct": 0.29,
+        "base_keys_per_sec": 172609.0,
+        "cur_keys_per_sec": 173112.0,
+        "keys_delta_pct": 0.29,
+        "base_put_p50_ms": 0.175,
+        "cur_put_p50_ms": 0.173,
+        "put_p50_delta_pct": -1.14,
+        "base_put_p99_ms": 2.792,
+        "cur_put_p99_ms": 2.816,
+        "put_p99_delta_pct": 0.86,
+        "base_get_p50_ms": 0.14,
+        "cur_get_p50_ms": 0.139,
+        "get_p50_delta_pct": -0.71,
+        "base_get_p99_ms": 0.707,
+        "cur_get_p99_ms": 0.717,
+        "get_p99_delta_pct": 1.41,
+        "base_exist_p50_ms": 0.066,
+        "cur_exist_p50_ms": 0.065,
+        "exist_p50_delta_pct": -1.52,
+        "base_exist_p99_ms": 0.343,
+        "cur_exist_p99_ms": 0.342,
+        "exist_p99_delta_pct": -0.29,
+        "read_evicted_delta_pp": 0.009,
+        "base_peak_rss_gib": 1.541,
+        "cur_peak_rss_gib": 1.546,
+        "base_bytes_per_key": 1318.8,
+        "cur_bytes_per_key": 1323.7,
+        "bpk_delta_pct": 0.37,
+        "base_peak_util_pct": 89.73,
+        "cur_peak_util_pct": 89.69,
+        "base_evict_passes": 12,
+        "cur_evict_passes": 12,
+        "base_evict_pass_max_ms": 64.93,
+        "cur_evict_pass_max_ms": 62.66,
+        "evict_max_delta_pct": -3.5,
+        "cur_scan_ratio_avg": 1.384,
+        "cur_scan_ratio_max": 2.224,
+        "cur_moved_pct_avg": 25.44,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": []
+      },
+      "qwen-bailian-tob": {
+        "name": "qwen-bailian-tob",
+        "amplify": 2,
+        "allow_eviction": true,
+        "verdict": "pass",
+        "base_ops_per_sec": 25834.6,
+        "cur_ops_per_sec": 25793.9,
+        "ops_delta_pct": -0.16,
+        "base_keys_per_sec": 44057.0,
+        "cur_keys_per_sec": 43987.4,
+        "keys_delta_pct": -0.16,
+        "base_put_p50_ms": 0.116,
+        "cur_put_p50_ms": 0.116,
+        "put_p50_delta_pct": 0.0,
+        "base_put_p99_ms": 0.419,
+        "cur_put_p99_ms": 0.428,
+        "put_p99_delta_pct": 2.15,
+        "base_get_p50_ms": 0.057,
+        "cur_get_p50_ms": 0.057,
+        "get_p50_delta_pct": 0.0,
+        "base_get_p99_ms": 0.118,
+        "cur_get_p99_ms": 0.119,
+        "get_p99_delta_pct": 0.85,
+        "base_exist_p50_ms": 0.051,
+        "cur_exist_p50_ms": 0.051,
+        "exist_p50_delta_pct": 0.0,
+        "base_exist_p99_ms": 0.091,
+        "cur_exist_p99_ms": 0.092,
+        "exist_p99_delta_pct": 1.1,
+        "read_evicted_delta_pp": -0.002,
+        "base_peak_rss_gib": 1.491,
+        "cur_peak_rss_gib": 1.479,
+        "base_bytes_per_key": 1273.3,
+        "cur_bytes_per_key": 1262.8,
+        "bpk_delta_pct": -0.82,
+        "base_peak_util_pct": 89.96,
+        "cur_peak_util_pct": 89.95,
+        "base_evict_passes": 12,
+        "cur_evict_passes": 12,
+        "base_evict_pass_max_ms": 70.8,
+        "cur_evict_pass_max_ms": 76.81,
+        "evict_max_delta_pct": 8.49,
+        "cur_scan_ratio_avg": 1.363,
+        "cur_scan_ratio_max": 2.086,
+        "cur_moved_pct_avg": 24.72,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": []
+      },
+      "freeinference-agent": {
+        "name": "freeinference-agent",
+        "amplify": 2,
+        "allow_eviction": true,
+        "verdict": "pass",
+        "base_ops_per_sec": 5509.82,
+        "cur_ops_per_sec": 5482.98,
+        "ops_delta_pct": -0.49,
+        "base_keys_per_sec": 118280.0,
+        "cur_keys_per_sec": 117703.0,
+        "keys_delta_pct": -0.49,
+        "base_put_p50_ms": 0.147,
+        "cur_put_p50_ms": 0.146,
+        "put_p50_delta_pct": -0.68,
+        "base_put_p99_ms": 4.169,
+        "cur_put_p99_ms": 4.166,
+        "put_p99_delta_pct": -0.07,
+        "base_get_p50_ms": 0.628,
+        "cur_get_p50_ms": 0.636,
+        "get_p50_delta_pct": 1.27,
+        "base_get_p99_ms": 1.586,
+        "cur_get_p99_ms": 1.606,
+        "get_p99_delta_pct": 1.26,
+        "base_exist_p50_ms": 0.069,
+        "cur_exist_p50_ms": 0.069,
+        "exist_p50_delta_pct": 0.0,
+        "base_exist_p99_ms": 0.717,
+        "cur_exist_p99_ms": 0.715,
+        "exist_p99_delta_pct": -0.28,
+        "read_evicted_delta_pp": 0.006,
+        "base_peak_rss_gib": 1.555,
+        "cur_peak_rss_gib": 1.555,
+        "base_bytes_per_key": 1315.2,
+        "cur_bytes_per_key": 1328.7,
+        "bpk_delta_pct": 1.03,
+        "base_peak_util_pct": 90.81,
+        "cur_peak_util_pct": 89.87,
+        "base_evict_passes": 12,
+        "cur_evict_passes": 12,
+        "base_evict_pass_max_ms": 151.07,
+        "cur_evict_pass_max_ms": 153.9,
+        "evict_max_delta_pct": 1.87,
+        "cur_scan_ratio_avg": 2.097,
+        "cur_scan_ratio_max": 9.624,
+        "cur_moved_pct_avg": 32.8,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": []
+      },
+      "qwen3.5-9b-coldfill": {
+        "name": "qwen3.5-9b-coldfill",
+        "amplify": 2,
+        "allow_eviction": false,
+        "verdict": "pass",
+        "base_ops_per_sec": 2709.69,
+        "cur_ops_per_sec": 2699.5,
+        "ops_delta_pct": -0.38,
+        "base_keys_per_sec": 298777.0,
+        "cur_keys_per_sec": 297654.0,
+        "keys_delta_pct": -0.38,
+        "base_put_p50_ms": 1.064,
+        "cur_put_p50_ms": 1.066,
+        "put_p50_delta_pct": 0.19,
+        "base_put_p99_ms": 1.818,
+        "cur_put_p99_ms": 1.819,
+        "put_p99_delta_pct": 0.06,
+        "base_get_p50_ms": 0.384,
+        "cur_get_p50_ms": 0.392,
+        "get_p50_delta_pct": 2.08,
+        "base_get_p99_ms": 0.695,
+        "cur_get_p99_ms": 0.731,
+        "get_p99_delta_pct": 5.18,
+        "base_exist_p50_ms": 0.189,
+        "cur_exist_p50_ms": 0.192,
+        "exist_p50_delta_pct": 1.59,
+        "base_exist_p99_ms": 3.927,
+        "cur_exist_p99_ms": 3.885,
+        "exist_p99_delta_pct": -1.07,
+        "read_evicted_delta_pp": 0.0,
+        "base_peak_rss_gib": 2.139,
+        "cur_peak_rss_gib": 2.156,
+        "base_bytes_per_key": 1070.0,
+        "cur_bytes_per_key": 1078.5,
+        "bpk_delta_pct": 0.79,
+        "base_peak_util_pct": 37.61,
+        "cur_peak_util_pct": 38.13,
+        "base_evict_passes": 0,
+        "cur_evict_passes": 0,
+        "base_evict_pass_max_ms": 0.0,
+        "cur_evict_pass_max_ms": 0.0,
+        "evict_max_delta_pct": 0.0,
+        "cur_scan_ratio_avg": 0.0,
+        "cur_scan_ratio_max": 0.0,
+        "cur_moved_pct_avg": 0.0,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": []
+      }
+    },
+    "bisect": null,
+    "report_rel_path": "reports/2026-12-12/REPORT.md",
+    "flamegraph_rel_docs": "2026-12-12/diff-flamegraph-fast25-toolagent.svg",
+    "triage_source": "deterministic"
+  },
+  "profiling": {
+    "base_samples": 1698,
+    "cur_samples": 1710,
+    "subsystems": [
+      {
+        "subsystem": "Route / Hash / Table",
+        "cur_pct": 23.39,
+        "base_pct": 21.55,
+        "delta_pct": 1.84
+      },
+      {
+        "subsystem": "Other / System",
+        "cur_pct": 19.42,
+        "base_pct": 19.96,
+        "delta_pct": -0.55
+      },
+      {
+        "subsystem": "RPC & Coroutine (coro_rpc/asio)",
+        "cur_pct": 14.44,
+        "base_pct": 14.9,
+        "delta_pct": -0.46
+      },
+      {
+        "subsystem": "Locking & Synchronization",
+        "cur_pct": 12.81,
+        "base_pct": 13.78,
+        "delta_pct": -0.97
+      },
+      {
+        "subsystem": "Memory Allocator & MemOps",
+        "cur_pct": 11.17,
+        "base_pct": 12.43,
+        "delta_pct": -1.26
+      },
+      {
+        "subsystem": "Read & Exist Path (Exist/Get/Lease)",
+        "cur_pct": 5.67,
+        "base_pct": 5.48,
+        "delta_pct": 0.2
+      },
+      {
+        "subsystem": "Write Path (PutStart/PutEnd)",
+        "cur_pct": 3.92,
+        "base_pct": 3.71,
+        "delta_pct": 0.21
+      },
+      {
+        "subsystem": "Serialization (struct_pack)",
+        "cur_pct": 3.1,
+        "base_pct": 2.24,
+        "delta_pct": 0.86
+      },
+      {
+        "subsystem": "Allocator & Placement",
+        "cur_pct": 2.51,
+        "base_pct": 2.89,
+        "delta_pct": -0.37
+      },
+      {
+        "subsystem": "Eviction",
+        "cur_pct": 1.87,
+        "base_pct": 1.59,
+        "delta_pct": 0.28
+      },
+      {
+        "subsystem": "Metrics & Observability",
+        "cur_pct": 1.7,
+        "base_pct": 1.47,
+        "delta_pct": 0.22
+      }
+    ],
+    "top_self": [
+      {
+        "function": "std::__detail::_Node_iterator<std::pair<std::string, std::allocator<char> > const, mooncake::route::KeySlot...",
+        "self_pct": 11.11,
+        "inc_pct": 11.11,
+        "delta_self_pct": 0.75
+      },
+      {
+        "function": "std::_Hash_bytes(void const*, unsigned long, unsigned long)@@CXXABI_1.3.5",
+        "self_pct": 7.54,
+        "inc_pct": 7.54,
+        "delta_self_pct": 0.59
+      },
+      {
+        "function": "[libc.so.6]",
+        "self_pct": 6.37,
+        "inc_pct": 73.33,
+        "delta_self_pct": -1.16
+      },
+      {
+        "function": "[libjemalloc.so.2]",
+        "self_pct": 6.2,
+        "inc_pct": 6.37,
+        "delta_self_pct": -0.87
+      },
+      {
+        "function": "pthread_rwlock_rdlock@@GLIBC_2.34",
+        "self_pct": 5.44,
+        "inc_pct": 5.44,
+        "delta_self_pct": -0.22
+      },
+      {
+        "function": "sendmsg@@GLIBC_2.2.5",
+        "self_pct": 4.04,
+        "inc_pct": 4.04,
+        "delta_self_pct": 0.03
+      },
+      {
+        "function": "epoll_wait@@GLIBC_2.3.2",
+        "self_pct": 3.39,
+        "inc_pct": 3.39,
+        "delta_self_pct": 0.09
+      },
+      {
+        "function": "mooncake::MasterService::MetadataAccessorRW::MetadataAccessorRW(mooncake::MasterService*, mooncake::MasterS...",
+        "self_pct": 3.39,
+        "inc_pct": 16.02,
+        "delta_self_pct": 0.45
+      },
+      {
+        "function": "struct_pack::err_code struct_pack::detail::unpacker<struct_pack::detail::memory_reader, 0ul, false>::deseri...",
+        "self_pct": 2.22,
+        "inc_pct": 2.51,
+        "delta_self_pct": 0.63
+      },
+      {
+        "function": "recv@@GLIBC_2.2.5",
+        "self_pct": 2.05,
+        "inc_pct": 2.05,
+        "delta_self_pct": -0.78
+      },
+      {
+        "function": "pthread_rwlock_unlock@GLIBC_2.2.5",
+        "self_pct": 1.99,
+        "inc_pct": 1.99,
+        "delta_self_pct": -0.9
+      },
+      {
+        "function": "pthread_mutex_lock@@GLIBC_2.2.5",
+        "self_pct": 1.93,
+        "inc_pct": 1.93,
+        "delta_self_pct": 0.28
+      },
+      {
+        "function": "void mooncake::route::ObjectRoute::BatchReadGrouped<mooncake::MasterService::BatchExistKeyImpl(std::vector<...",
+        "self_pct": 1.7,
+        "inc_pct": 1.99,
+        "delta_self_pct": 0.34
+      },
+      {
+        "function": "[vdso]",
+        "self_pct": 1.64,
+        "inc_pct": 1.64,
+        "delta_self_pct": 0.46
+      },
+      {
+        "function": "pthread_mutex_unlock@@GLIBC_2.2.5",
+        "self_pct": 1.64,
+        "inc_pct": 1.64,
+        "delta_self_pct": -0.66
+      },
+      {
+        "function": "mooncake::MasterService::InsertMetadata(mooncake::MasterService::MetadataAccessorRW&, std::pair<unsigned lo...",
+        "self_pct": 1.58,
+        "inc_pct": 3.68,
+        "delta_self_pct": -0.25
+      },
+      {
+        "function": "mooncake::AllocatedBuffer::get_descriptor(std::optional<mooncake::SegmentLocality>*) const",
+        "self_pct": 1.58,
+        "inc_pct": 1.81,
+        "delta_self_pct": -0.19
+      },
+      {
+        "function": "malloc",
+        "self_pct": 1.35,
+        "inc_pct": 1.35,
+        "delta_self_pct": 0.11
+      },
+      {
+        "function": "mooncake::MasterService::ReadReplicaList(mooncake::TenantId const&, std::string, std::allocator<char> > con...",
+        "self_pct": 1.05,
+        "inc_pct": 3.27,
+        "delta_self_pct": -0.24
+      },
+      {
+        "function": "std::_Hashtable<std::string, std::allocator<char> >, std::pair<std::string, std::allocator<char> > const, m...",
+        "self_pct": 1.05,
+        "inc_pct": 1.05,
+        "delta_self_pct": -0.36
+      }
+    ],
+    "top_inclusive": [
+      {
+        "function": "mooncake::WrappedMasterService::BatchPutStart(std::pair<unsigned long, unsigned long> const&, std::vector<s...",
+        "inc_pct": 27.37,
+        "self_pct": 0.23,
+        "delta_inc_pct": -0.84
+      },
+      {
+        "function": "mooncake::MasterService::PutStart(std::pair<unsigned long, unsigned long> const&, std::string, std::allocat...",
+        "inc_pct": 27.02,
+        "self_pct": 0.35,
+        "delta_inc_pct": -0.84
+      },
+      {
+        "function": "mooncake::MasterService::MetadataAccessorRW::MetadataAccessorRW(mooncake::MasterService*, mooncake::MasterS...",
+        "inc_pct": 16.02,
+        "self_pct": 3.39,
+        "delta_inc_pct": 1.01
+      },
+      {
+        "function": "mooncake::MasterService::BatchPutEnd(std::pair<unsigned long, unsigned long> const&, std::vector<mooncake::...",
+        "inc_pct": 12.51,
+        "self_pct": 0.23,
+        "delta_inc_pct": 1.44
+      },
+      {
+        "function": "mooncake::WrappedMasterService::BatchPutEnd(std::pair<unsigned long, unsigned long> const&, std::vector<moo...",
+        "inc_pct": 12.51,
+        "self_pct": 0.0,
+        "delta_inc_pct": 1.44
+      },
+      {
+        "function": "mooncake::WrappedMasterService::BatchExistKey(std::vector<std::string, std::allocator<char> >, std::allocat...",
+        "inc_pct": 11.81,
+        "self_pct": 0.06,
+        "delta_inc_pct": 2.04
+      },
+      {
+        "function": "mooncake::MasterService::BatchExistKey(std::vector<std::string, std::allocator<char> >, std::allocator<std:...",
+        "inc_pct": 11.58,
+        "self_pct": 0.0,
+        "delta_inc_pct": 1.98
+      },
+      {
+        "function": "coro_io::post_helper<async_simple::Try<std::vector<tl::expected<mooncake::GetReplicaListResponse, mooncake:...",
+        "inc_pct": 11.4,
+        "self_pct": 0.23,
+        "delta_inc_pct": -1.55
+      },
+      {
+        "function": "mooncake::MasterService::PutEnd(std::pair<unsigned long, unsigned long> const&, mooncake::ObjectMeta const&...",
+        "inc_pct": 11.11,
+        "self_pct": 0.58,
+        "delta_inc_pct": 1.28
+      },
+      {
+        "function": "std::__detail::_Node_iterator<std::pair<std::string, std::allocator<char> > const, mooncake::route::KeySlot...",
+        "inc_pct": 11.11,
+        "self_pct": 11.11,
+        "delta_inc_pct": 0.75
+      },
+      {
+        "function": "mooncake::MasterService::BatchExistKeyImpl(std::vector<std::string, std::allocator<char> >, std::allocator<...",
+        "inc_pct": 10.18,
+        "self_pct": 0.18,
+        "delta_inc_pct": 1.52
+      },
+      {
+        "function": "mooncake::MasterService::AllocateAndInsertMetadata(mooncake::MasterService::MetadataAccessorRW&, std::pair<...",
+        "inc_pct": 10.06,
+        "self_pct": 0.18,
+        "delta_inc_pct": -0.01
+      },
+      {
+        "function": "mooncake::WrappedMasterService::BatchGetReplicaList(std::vector<std::string, std::allocator<char> >, std::a...",
+        "inc_pct": 9.12,
+        "self_pct": 0.06,
+        "delta_inc_pct": -1.65
+      },
+      {
+        "function": "mooncake::MasterService::BatchGetReplicaList(std::vector<std::string, std::allocator<char> >, std::allocato...",
+        "inc_pct": 9.06,
+        "self_pct": 0.18,
+        "delta_inc_pct": -1.42
+      },
+      {
+        "function": "[libjemalloc.so.2]",
+        "inc_pct": 6.37,
+        "self_pct": 6.2,
+        "delta_inc_pct": -0.81
+      },
+      {
+        "function": "coro_rpc::internal::execute_coro(coro_rpc::internal::execute_coro<coro_rpc::protocol::coro_rpc_protocol, co...",
+        "inc_pct": 5.91,
+        "self_pct": 0.64,
+        "delta_inc_pct": 0.96
+      },
+      {
+        "function": "mooncake::MasterService::AllocateReplicas(std::string, std::allocator<char> > const&, unsigned long, moonca...",
+        "inc_pct": 5.5,
+        "self_pct": 0.94,
+        "delta_inc_pct": 0.37
+      },
+      {
+        "function": "mooncake::MasterService::AllocateMemoryReplicas(mooncake::ReplicaAllocationRequest const&, mooncake::Placem...",
+        "inc_pct": 4.33,
+        "self_pct": 0.18,
+        "delta_inc_pct": 0.15
+      },
+      {
+        "function": "std::_Function_handler<void (), coro_rpc::coro_connection::start_impl<coro_rpc::protocol::coro_rpc_protocol...",
+        "inc_pct": 4.27,
+        "self_pct": 0.12,
+        "delta_inc_pct": -0.62
+      },
+      {
+        "function": "void coro_rpc::coro_connection::direct_response_msg<coro_rpc::protocol::coro_rpc_protocol>(std::chrono::tim...",
+        "inc_pct": 4.15,
+        "self_pct": 0.0,
+        "delta_inc_pct": -0.62
+      }
+    ],
+    "top_increases": [
+      {
+        "function": "std::__detail::_Node_iterator<std::pair<std::string, std::allocator<char> > const, mooncake::route::KeySlot...",
+        "base_pct": 10.37,
+        "cur_pct": 11.11,
+        "delta_pct": 0.75
+      },
+      {
+        "function": "pthread_rwlock_wrlock@GLIBC_2.2.5",
+        "base_pct": 0.29,
+        "cur_pct": 0.94,
+        "delta_pct": 0.64
+      },
+      {
+        "function": "struct_pack::err_code struct_pack::detail::unpacker<struct_pack::detail::memory_reader, 0ul, false>::deseri...",
+        "base_pct": 1.59,
+        "cur_pct": 2.22,
+        "delta_pct": 0.63
+      },
+      {
+        "function": "std::_Hash_bytes(void const*, unsigned long, unsigned long)@@CXXABI_1.3.5",
+        "base_pct": 6.95,
+        "cur_pct": 7.54,
+        "delta_pct": 0.59
+      },
+      {
+        "function": "coro_rpc::internal::execute_coro(coro_rpc::internal::execute_coro<coro_rpc::protocol::coro_rpc_protocol, co...",
+        "base_pct": 0.18,
+        "cur_pct": 0.64,
+        "delta_pct": 0.47
+      },
+      {
+        "function": "mooncake::MasterService::ReadExistence(mooncake::ObjectMetadata const&, std::optional<std::chrono::time_poi...",
+        "base_pct": 0.18,
+        "cur_pct": 0.64,
+        "delta_pct": 0.47
+      },
+      {
+        "function": "[vdso]",
+        "base_pct": 1.18,
+        "cur_pct": 1.64,
+        "delta_pct": 0.46
+      },
+      {
+        "function": "mooncake::MasterService::MetadataAccessorRW::MetadataAccessorRW(mooncake::MasterService*, mooncake::MasterS...",
+        "base_pct": 2.94,
+        "cur_pct": 3.39,
+        "delta_pct": 0.45
+      },
+      {
+        "function": "void mooncake::route::ObjectRoute::BatchReadGrouped<mooncake::MasterService::BatchExistKeyImpl(std::vector<...",
+        "base_pct": 1.35,
+        "cur_pct": 1.7,
+        "delta_pct": 0.34
+      },
+      {
+        "function": "pthread_mutex_lock@@GLIBC_2.2.5",
+        "base_pct": 1.65,
+        "cur_pct": 1.93,
+        "delta_pct": 0.28
+      },
+      {
+        "function": "void struct_pack::serialize_to<0ul, std::string, std::allocator<char> >, std::vector<tl::expected<bool, moo...",
+        "base_pct": 0.0,
+        "cur_pct": 0.23,
+        "delta_pct": 0.23
+      },
+      {
+        "function": "pthread_cond_wait@@GLIBC_2.3.2",
+        "base_pct": 0.24,
+        "cur_pct": 0.47,
+        "delta_pct": 0.23
+      },
+      {
+        "function": "mooncake::route::SlotHandle::reset()",
+        "base_pct": 0.41,
+        "cur_pct": 0.64,
+        "delta_pct": 0.23
+      },
+      {
+        "function": "mooncake::metadata::LeaseEvictionIndex::OnWrite(mooncake::route::Guard<(mooncake::LockMode)1> const&)",
+        "base_pct": 0.18,
+        "cur_pct": 0.41,
+        "delta_pct": 0.23
+      },
+      {
+        "function": "mooncake::MasterMetricManager::dec_mem_cache_nums(long)",
+        "base_pct": 0.06,
+        "cur_pct": 0.29,
+        "delta_pct": 0.23
+      }
+    ],
+    "top_decreases": [
+      {
+        "function": "[libc.so.6]",
+        "base_pct": 7.54,
+        "cur_pct": 6.37,
+        "delta_pct": -1.16
+      },
+      {
+        "function": "pthread_rwlock_unlock@GLIBC_2.2.5",
+        "base_pct": 2.89,
+        "cur_pct": 1.99,
+        "delta_pct": -0.9
+      },
+      {
+        "function": "[libjemalloc.so.2]",
+        "base_pct": 7.07,
+        "cur_pct": 6.2,
+        "delta_pct": -0.87
+      },
+      {
+        "function": "recv@@GLIBC_2.2.5",
+        "base_pct": 2.83,
+        "cur_pct": 2.05,
+        "delta_pct": -0.78
+      },
+      {
+        "function": "pthread_mutex_unlock@@GLIBC_2.2.5",
+        "base_pct": 2.3,
+        "cur_pct": 1.64,
+        "delta_pct": -0.66
+      },
+      {
+        "function": "coro_io::post(coro_io::post<mooncake::rpc_worker_pool_detail::PooledHandler<&mooncake::WrappedMasterService...",
+        "base_pct": 0.65,
+        "cur_pct": 0.23,
+        "delta_pct": -0.41
+      },
+      {
+        "function": "std::_Hashtable<std::string, std::allocator<char> >, std::pair<std::string, std::allocator<char> > const, m...",
+        "base_pct": 1.41,
+        "cur_pct": 1.05,
+        "delta_pct": -0.36
+      },
+      {
+        "function": "mooncake::route::Guard<(mooncake::LockMode)0>::~Guard()",
+        "base_pct": 0.41,
+        "cur_pct": 0.06,
+        "delta_pct": -0.35
+      },
+      {
+        "function": "epoll_ctl@@GLIBC_2.3.2",
+        "base_pct": 1.12,
+        "cur_pct": 0.82,
+        "delta_pct": -0.3
+      },
+      {
+        "function": "mooncake::eviction::Evictor::Pass::RunEntry(mooncake::metadata::EvictionIndex::Entry const&, bool)",
+        "base_pct": 0.94,
+        "cur_pct": 0.64,
+        "delta_pct": -0.3
+      }
+    ]
+  }
+}

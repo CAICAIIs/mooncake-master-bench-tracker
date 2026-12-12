@@ -1,0 +1,103 @@
+# Mooncake Master Benchmark Tracker Configuration
+# Switch schedule_mode to "weekly" (and update crontab) once daily soak testing stabilizes.
+
+schedule_mode: daily
+timezone: Asia/Shanghai
+
+upstream:
+  repo: kvcache-ai/Mooncake
+  url: https://github.com/kvcache-ai/Mooncake.git
+  fallback_urls: []
+  branch: main
+  store_watch_paths:
+    - mooncake-store/
+    - mooncake-common/
+    - CMakeLists.txt
+    - cmake/
+
+tracker:
+  repo: CAICAIIs/mooncake-master-bench-tracker
+  branch: main
+  pages_base_url: https://caicaiis.github.io/mooncake-master-bench-tracker
+  fetch_mirrors: []
+  git_author_name: CAICAIIs
+  git_author_email: ""
+  signoff: ""
+
+paths:
+  work_dir: ~/mooncake-bench-work
+  build_tmp_dir: /dev/shm/mooncake-bench-build
+  ccache_dir: ~/.cache/ccache-mooncake-bench
+  ccache_max_size: 8G
+  fetchcontent_dir: ~/mooncake-bench-work/fetchcontent-cache
+  pybind11_hint: ""
+  github_token_file: ~/.config/mooncake-bench/github.token
+  llm_env_file: ~/.config/mooncake-bench/llm.env
+  local_override_file: ~/.config/mooncake-bench/local.yaml
+
+build:
+  build_type: RelWithDebInfo
+  cxx_flags: "-O3 -g -fno-omit-frame-pointer -DNDEBUG"
+  c_flags: "-O3 -g -fno-omit-frame-pointer -DNDEBUG"
+  store_use_jemalloc: true
+  jobs: 64
+  binary_cache_keep: 14
+
+run_policy:
+  # Per requirement: still execute even when no mooncake-store/ files changed.
+  skip_when_no_store_change: false
+  # When base == head (zero new commits in upstream/main since last run), still run
+  # a head-vs-head stability check if true.
+  run_stability_when_same_commit: true
+  # Wait up to max_load_wait_sec if host 1m load exceeds max_host_load_1m.
+  max_host_load_1m: 60.0
+  max_load_wait_sec: 900
+
+benchmark:
+  seed: 42
+  speed: 0
+  rpc_threads: 64
+  eviction_worker_threads: 4
+  clone_spread_us: 1000
+  rpc_timeout_ms: 60000
+  base_port: 51100
+  runs: 3
+  confirm_regression: true
+  auto_bisect: true
+  max_bisect_steps: 5
+  # Pin Master and Bench client to separate NUMA sockets to eliminate cross-socket jitter.
+  master_numa_node: 0
+  bench_numa_node: 1
+  # Profile selected for the independent post-gate CPU profiling & Diff FlameGraph pass.
+  # Uses the profile's own amplify so RSS / B/key stay strictly comparable across all profiles.
+  perf_profile: fast25-toolagent
+  # Core daily profile matrix (fast, complementary, ~15-25 min total on 180-core host).
+  profiles:
+    - name: fast25-toolagent
+      amplify: 2
+      segment_bytes: 17179869184       # 16 GiB -> drives sustained eviction at 0.90 watermark
+      eviction_high_watermark_ratio: 0.90
+      allow_eviction: true
+    - name: qwen-bailian-tob
+      amplify: 2
+      segment_bytes: 17179869184       # 16 GiB
+      eviction_high_watermark_ratio: 0.90
+      allow_eviction: true
+    - name: freeinference-agent
+      amplify: 2
+      segment_bytes: 17179869184       # 16 GiB
+      eviction_high_watermark_ratio: 0.90
+      allow_eviction: true
+    - name: qwen3.5-9b-coldfill
+      amplify: 2
+      segment_bytes: 68719476736       # 64 GiB -> resident cold-fill, zero eviction
+      eviction_high_watermark_ratio: 1.0
+      allow_eviction: false
+
+issue:
+  enabled: true
+  mode: rolling_monthly
+  title_prefix: "[Perf] Mooncake Master Daily Benchmark Tracker"
+  regression_title_prefix: "[Perf Regression] Mooncake Master"
+  labels: []
+  history_table_rows: 14
