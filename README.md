@@ -7,7 +7,7 @@ Automated A/B performance regression tracker, memory/eviction telemetry collecto
 - **Clean A/B Regression Gate**: Directly invokes upstream `master_trace_runner.py` and `master_trace_gate.py` with interleaved base/current runs, noise-aware statistical gating (`pass` / `regression` / `inconclusive` / `invalid`), and automatic regression confirmation + optional `git bisect` across `mooncake-store/` & `mooncake-common/` commits.
 - **Uncontaminated Profiling & Telemetry Pass**: Runs a separate post-gate observation pass per side to collect `/proc/<pid>/status` peak RSS (`B/key`), Prometheus `/metrics` utilization and allocation failures, `[EVICT-RESULT]` eviction pass latency & scan amplification, and rootless 99Hz `SIGPROF` call-stack sampling (`libstack_sampler.so`) -> subsystem CPU breakdown & interactive Diff FlameGraph SVGs.
 - **Rolling Monthly Upstream Tracking Issue**: Maintains one rolling monthly tracking issue in `kvcache-ai/Mooncake` (live dashboard + trend charts in the issue body, daily English A/B comment appended) plus standalone alert issues only when a confirmed `REGRESSION` occurs.
-- **Schedule Flexibility**: Configured in `config/bench.yaml` and `deploy/crontab.example` for daily `01:00 CST` runs during initial soak testing; switching to weekly requires only changing the cron schedule and `schedule_mode`.
+- **Schedule Flexibility**: Configured in `config/bench.yaml` and `deploy/crontab.example` for daily `23:00 CST` runs during initial soak testing; switching to weekly requires only changing the cron schedule and `schedule_mode`.
 
 ## Quick Start
 

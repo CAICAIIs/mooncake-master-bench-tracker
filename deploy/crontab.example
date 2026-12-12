@@ -1,6 +1,6 @@
 # Mooncake Master Automated Benchmark Schedule (host timezone: Asia/Shanghai)
-# Daily at 01:00 local time (soak testing phase):
-0 1 * * * /path/to/mooncake-master-bench-tracker/deploy/run_daily_cron.sh
+# Daily at 23:00 local time (soak testing phase):
+0 23 * * * /path/to/mooncake-master-bench-tracker/deploy/run_daily_cron.sh
 
-# To switch to Weekly (every Sunday at 01:00 local time), replace the line above with:
-# 0 1 * * 0 /path/to/mooncake-master-bench-tracker/deploy/run_daily_cron.sh
+# To switch to Weekly (every Sunday at 23:00 local time), replace the line above with:
+# 0 23 * * 0 /path/to/mooncake-master-bench-tracker/deploy/run_daily_cron.sh
