@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -547,6 +546,7 @@ def push_tracker_artifacts(
                                 f.write(src_path.read_bytes())
                                 f.flush()
                                 os.fsync(f.fileno())
+                            os.chmod(tmp_p, 0o644)
                             if rel in tracked_in_head:
                                 # Atomic move-aside -> O_NOFOLLOW+fstat regular-file verify -> SHA-256 ->
                                 # os.link no-overwrite -> post-link old-inode re-verify before removing backup.
@@ -607,24 +607,10 @@ def push_tracker_artifacts(
                                         conflict_rel = rel
                                         raise
 
-                                    # Detect concurrent open-fd writers on original inode BEFORE deleting backup:
-                                    # 1) On Linux, F_SETLEASE(F_WRLCK) atomically detects any other open fd on this inode.
-                                    # 2) Re-check stat metadata + SHA-256 + post-hash stat metadata (catches in-place
-                                    #    rewrites of already-read blocks during hashing).
-                                    if sys.platform == "linux":
-                                        f_setlease = getattr(fcntl, "F_SETLEASE", 1024)
-                                        try:
-                                            fcntl.fcntl(bak_fd, f_setlease, fcntl.F_WRLCK)
-                                            fcntl.fcntl(bak_fd, f_setlease, fcntl.F_UNLCK)
-                                        except BlockingIOError:
-                                            conflict_rel = rel
-                                            raise FileExistsError(
-                                                f"tracked target {rel!r} still has another open fd on original inode; "
-                                                f"preserved backup at {bak_p}"
-                                            )
-                                        except OSError:
-                                            pass  # Filesystem or privilege does not support leases
-
+                                    # Re-check stat metadata + SHA-256 + post-hash stat metadata BEFORE deleting
+                                    # backup to catch concurrent old-fd writes (including in-place rewrites of
+                                    # already-read blocks during hashing) without relying on F_SETLEASE (which
+                                    # unconditionally returns EAGAIN on some Linux container/network filesystems).
                                     if (
                                         _stat_sig(bak_fd) != sig_before
                                         or _hash_fd(bak_fd) != expected_hash

@@ -843,12 +843,8 @@ class TestPipeline(unittest.TestCase):
                     self.assertIn("preserved backup", str(ctx.exception))
                 baks5 = list((repo / "history").glob(".history.jsonl.bak-*"))
                 self.assertEqual(len(baks5), 1)
-                if read_state["mutated"]:
-                    # Fallback path (macOS / non-lease FS): caught in-place rewrite during hash2 via fstat
-                    self.assertTrue(baks5[0].read_bytes().startswith(b"X"))
-                else:
-                    # Linux F_SETLEASE(F_WRLCK) caught the open fd even BEFORE hash2 started!
-                    self.assertIn("another open fd", str(ctx.exception))
+                self.assertTrue(read_state["mutated"])
+                self.assertTrue(baks5[0].read_bytes().startswith(b"X"))
                 baks5[0].unlink()
             finally:
                 orig_rw.close()
@@ -979,6 +975,71 @@ class TestPipeline(unittest.TestCase):
             self.assertIn("history/history.jsonl", stderr_buf_n.getvalue())
             self.assertIn("reset --mixed", stderr_buf_n.getvalue())
             self.assertNotIn("checkout --", stderr_buf_n.getvalue())
+
+            # Case O: full happy-path publish of BOTH a tracked file and a brand-new untracked file
+            # must succeed cleanly on both macOS and Linux (catches false-positive EAGAIN/F_SETLEASE bugs).
+            bare_remote = Path(td) / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "push", str(bare_remote), "HEAD:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            remote_work = Path(td) / "remote_work"
+            subprocess.run(["git", "clone", str(bare_remote), str(remote_work)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=remote_work, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=remote_work, check=True)
+            new_hist = h_lines + json.dumps({"date": "2026-12-12", "run_id": "r3"}) + "\n"
+            (stage / "history" / "history.jsonl").write_text(new_hist, encoding="utf-8")
+            (stage / "reports" / "happy.md").write_text("# Happy\n", encoding="utf-8")
+            (remote_work / "history" / "history.jsonl").write_text(new_hist, encoding="utf-8")
+            (remote_work / "reports").mkdir(exist_ok=True)
+            (remote_work / "reports" / "happy.md").write_text("# Happy\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=remote_work, check=True)
+            subprocess.run(["git", "commit", "-m", "publish happy"], cwd=remote_work, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "push", "origin", "main"], cwd=remote_work, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            real_new_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=remote_work, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            api_responses_o = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": real_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": real_new_sha}}),
+            ]
+
+            def _fetch_from_bare_remote(cmd: list[str], *args: object, **kwargs: object) -> object:
+                if "fetch" in cmd:
+                    patched = [str(bare_remote) if c.startswith("https://github.com/") else c for c in cmd]
+                    return real_run(patched, *args, **kwargs)  # type: ignore[arg-type]
+                return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=api_responses_o),
+                mock.patch("scripts.publish_github.subprocess.run", side_effect=_fetch_from_bare_remote),
+            ):
+                got_sha = push_tracker_artifacts(
+                    repo,
+                    cfg,
+                    "msg",
+                    "tok",
+                    artifact_paths=["history/history.jsonl", "reports/happy.md"],
+                    source_root=stage,
+                )
+            self.assertEqual(got_sha, real_new_sha)
+            self.assertEqual((repo / "history" / "history.jsonl").read_text(encoding="utf-8"), new_hist)
+            self.assertEqual((repo / "reports" / "happy.md").read_text(encoding="utf-8"), "# Happy\n")
+            self.assertEqual(list((repo / "history").glob(".history.jsonl.bak-*")), [])
+            self.assertEqual(
+                subprocess.run(
+                    ["git", "status", "--porcelain", "--untracked-files=all"],
+                    cwd=repo,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip(),
+                "",
+            )
 
     def test_profiling_diff_flamegraph_and_zero_sample_guard(self) -> None:
         base = Counter(
