@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Manage upstream Mooncake source mirror, commit inspection, and cached builds."""
+"""Manage upstream Mooncake source mirror, commit inspection, fingerprinted
+binary cache, sanitized subprocess env, and work-directory retention cleanup.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -13,16 +17,61 @@ from pathlib import Path
 from typing import Any
 
 
+ALLOWED_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TZ",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TERM",
+        "CC",
+        "CXX",
+        "CMAKE_PREFIX_PATH",
+        "PKG_CONFIG_PATH",
+        "LD_LIBRARY_PATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+
+
+def sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a strict exact-key allowlist copy of os.environ (no prefix wildcards)
+    so build/benchmark child processes never inherit credentials, SSH_AUTH_SOCK,
+    LD_PRELOAD, CCACHE_REMOTE_STORAGE, or STACK_SAMPLER_* variables.
+    """
+    out: dict[str, str] = {k: v for k, v in os.environ.items() if k in ALLOWED_ENV_KEYS}
+    if extra:
+        out.update(extra)
+    return out
+
+
 @dataclass
 class BuildArtifact:
     sha: str
     short_sha: str
+    fingerprint: str
     master_bin: Path
     bench_bin: Path | None
     runner_script: Path | None
     gate_script: Path | None
     profile_dir: Path | None
     jemalloc_linked: bool
+    build_type: str
+    cxx_flags: str
     build_seconds: float
     from_cache: bool
 
@@ -35,13 +84,14 @@ def _run(
     check: bool = True,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    eff_env = env if env is not None else sanitized_subprocess_env()
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "w", encoding="utf-8") as log_f:
             proc = subprocess.run(
                 cmd,
                 cwd=str(cwd) if cwd else None,
-                env=env,
+                env=eff_env,
                 stdout=log_f,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -59,7 +109,7 @@ def _run(
     proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
-        env=env,
+        env=eff_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -85,11 +135,44 @@ class BuildManager:
         self.build_tmp_dir = Path(os.path.expanduser(paths["build_tmp_dir"]))
         self.ccache_dir = Path(os.path.expanduser(paths["ccache_dir"]))
         self.fetchcontent_dir = Path(
-            os.path.expanduser(paths.get("fetchcontent_dir", str(self.work_dir / "fetchcontent-cache")))
+            os.path.expanduser(
+                paths.get("fetchcontent_dir", str(self.work_dir / "fetchcontent-cache"))
+            )
         )
         self.pybind11_hint = Path(os.path.expanduser(paths.get("pybind11_hint", "")))
-        for d in (self.work_dir, self.wt_dir, self.cache_dir, self.ccache_dir, self.fetchcontent_dir):
+        for d in (
+            self.work_dir,
+            self.wt_dir,
+            self.cache_dir,
+            self.ccache_dir,
+            self.fetchcontent_dir,
+        ):
             d.mkdir(parents=True, exist_ok=True)
+        self._cc_bin = os.environ.get("CC") or shutil.which("gcc") or "gcc"
+        self._cxx_bin = os.environ.get("CXX") or shutil.which("g++") or "g++"
+        self._compiler_sig = self._detect_compiler_sig()
+
+    def _detect_compiler_sig(self) -> str:
+        parts = []
+        for label, exe in (("cc", self._cc_bin), ("cxx", self._cxx_bin)):
+            proc = _run([exe, "--version"], check=False, timeout=10)
+            ver = proc.stdout.splitlines()[0].strip() if proc.returncode == 0 and proc.stdout else "unknown"
+            parts.append(f"{label}={exe}:{ver}")
+        return "|".join(parts)
+
+    def build_fingerprint(self) -> str:
+        bcfg = self.cfg["build"]
+        payload = {
+            "build_type": str(bcfg["build_type"]),
+            "cxx_flags": str(bcfg["cxx_flags"]),
+            "c_flags": str(bcfg["c_flags"]),
+            "store_use_jemalloc": bool(bcfg.get("store_use_jemalloc", True)),
+            "compiler": self._compiler_sig,
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        return digest[:12]
 
     def sync_upstream(self) -> None:
         upstream_url = self.cfg["upstream"]["url"]
@@ -106,7 +189,10 @@ class BuildManager:
         ]
         if not (self.src_dir / ".git").exists():
             print(f"[build] cloning {upstream_url} -> {self.src_dir}", flush=True)
-            _run(["git", *git_http_opts, "clone", "--no-checkout", upstream_url, str(self.src_dir)], timeout=300)
+            _run(
+                ["git", *git_http_opts, "clone", "--no-checkout", upstream_url, str(self.src_dir)],
+                timeout=300,
+            )
 
         last_err: Exception | None = None
         for url in urls:
@@ -131,27 +217,52 @@ class BuildManager:
         raise RuntimeError(f"All upstream fetch URLs failed; last error: {last_err}")
 
     def resolve_rev(self, rev: str) -> str:
-        return _run(["git", "rev-parse", f"{rev}^{{commit}}"], cwd=self.src_dir).stdout.strip()
+        return _run(["git", "rev-parse", f"{rev}^{{commit}}"], cwd=self.src_dir, timeout=30).stdout.strip()
 
     def resolve_head(self) -> str:
         branch = self.cfg["upstream"]["branch"]
         return self.resolve_rev(f"origin/{branch}")
 
+    def is_ancestor(self, ancestor_sha: str, descendant_sha: str) -> bool:
+        proc = _run(
+            ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+            cwd=self.src_dir,
+            check=False,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            return True
+        if proc.returncode == 1:
+            return False
+        raise RuntimeError(
+            f"git merge-base --is-ancestor {ancestor_sha} {descendant_sha} failed "
+            f"({proc.returncode}): {proc.stderr.strip()}"
+        )
+
     def resolve_commit_hours_ago(self, hours: int = 24) -> str:
         branch = self.cfg["upstream"]["branch"]
         out = _run(
-            ["git", "rev-list", "-1", f"--before={hours} hours ago", f"origin/{branch}"],
+            [
+                "git",
+                "rev-list",
+                "--first-parent",
+                "-1",
+                f"--before={hours} hours ago",
+                f"origin/{branch}",
+            ],
             cwd=self.src_dir,
+            timeout=30,
         ).stdout.strip()
         if out:
             return out
-        # Fallback to parent commit if repo history is shallow.
         return self.resolve_rev(f"origin/{branch}~1")
 
     def commit_info(self, sha: str) -> dict[str, Any]:
         fmt = "%H%x1f%h%x1f%cI%x1f%an%x1f%s"
         line = _run(
-            ["git", "show", "-s", f"--format={fmt}", sha], cwd=self.src_dir
+            ["git", "show", "-s", f"--format={fmt}", sha],
+            cwd=self.src_dir,
+            timeout=30,
         ).stdout.strip()
         parts = line.split("\x1f")
         return {
@@ -168,10 +279,16 @@ class BuildManager:
         if base_sha == head_sha:
             return []
         fmt = "%H%x1f%h%x1f%cI%x1f%an%x1f%s"
-        cmd = ["git", "log", "--first-parent", f"--format={fmt}", f"{base_sha}..{head_sha}"]
+        cmd = [
+            "git",
+            "log",
+            "--first-parent",
+            f"--format={fmt}",
+            f"{base_sha}..{head_sha}",
+        ]
         if paths:
             cmd.extend(["--", *paths])
-        out = _run(cmd, cwd=self.src_dir).stdout.strip()
+        out = _run(cmd, cwd=self.src_dir, timeout=60).stdout.strip()
         if not out:
             return []
         commits = []
@@ -197,38 +314,22 @@ class BuildManager:
         cmd = ["git", "diff", "--stat", f"{base_sha}..{head_sha}"]
         if paths:
             cmd.extend(["--", *paths])
-        return _run(cmd, cwd=self.src_dir).stdout.strip()
-
-    def diff_excerpt(
-        self,
-        base_sha: str,
-        head_sha: str,
-        paths: list[str] | None = None,
-        max_chars: int = 12000,
-    ) -> str:
-        if base_sha == head_sha:
-            return ""
-        cmd = ["git", "diff", "--unified=2", f"{base_sha}..{head_sha}"]
-        if paths:
-            cmd.extend(["--", *paths])
-        text = _run(cmd, cwd=self.src_dir).stdout
-        if len(text) > max_chars:
-            return text[:max_chars] + "\n... (diff truncated)\n"
-        return text
+        return _run(cmd, cwd=self.src_dir, timeout=60).stdout.strip()
 
     def _check_jemalloc(self, binary: Path) -> bool:
-        proc = _run(["ldd", str(binary)], check=False)
-        return "jemalloc" in proc.stdout.lower()
+        proc = _run(["ldd", str(binary)], check=False, timeout=15)
+        return proc.returncode == 0 and "libjemalloc" in proc.stdout.lower()
 
     def _binary_deps_resolved(self, binary: Path) -> bool:
-        proc = _run(["ldd", str(binary)], check=False)
+        proc = _run(["ldd", str(binary)], check=False, timeout=15)
         return proc.returncode == 0 and "not found" not in proc.stdout
 
     def _bundle_build_shared_libs(
         self, binaries: list[Path], build_dir: Path, staging_dir: Path
     ) -> None:
-        """Copy any shared libraries produced inside build_dir into staging/lib
-        and patch RPATH to $ORIGIN/lib so cached binaries are self-contained.
+        """Copy shared libraries produced inside build_dir into staging/lib
+        and patch RPATH to $ORIGIN/lib. Fails loudly if build-tree libs exist
+        but patchelf is missing or fails.
         """
         lib_dir = staging_dir / "lib"
         lib_dir.mkdir(parents=True, exist_ok=True)
@@ -237,7 +338,7 @@ class BuildManager:
         for b in binaries:
             if not b.is_file():
                 continue
-            proc = _run(["ldd", str(b)], check=False)
+            proc = _run(["ldd", str(b)], check=False, timeout=15)
             for line in proc.stdout.splitlines():
                 if "=>" not in line:
                     continue
@@ -247,14 +348,26 @@ class BuildManager:
                     if src_lib.name not in copied:
                         shutil.copy2(src_lib, lib_dir / src_lib.name)
                         copied.add(src_lib.name)
-        patchelf = shutil.which("patchelf")
-        if patchelf:
+        if copied:
+            patchelf = shutil.which("patchelf")
+            if not patchelf:
+                raise RuntimeError(
+                    f"Build produced shared libs {sorted(copied)} but patchelf is not installed"
+                )
             for b in binaries:
                 staged_bin = staging_dir / b.name
                 if staged_bin.is_file():
                     _run(
                         [patchelf, "--set-rpath", "$ORIGIN/lib", str(staged_bin)],
+                        check=True,
+                        timeout=30,
+                    )
+            for lib_f in lib_dir.iterdir():
+                if lib_f.is_file():
+                    _run(
+                        [patchelf, "--set-rpath", "$ORIGIN", str(lib_f)],
                         check=False,
+                        timeout=30,
                     )
 
     def _prepare_submodules(self, wt_path: Path) -> None:
@@ -269,12 +382,26 @@ class BuildManager:
         _run(
             ["git", "submodule", "update", "--init", "--depth", "1", "extern/pybind11"],
             cwd=wt_path,
+            timeout=300,
         )
+
+    def _extract_cmake_pin(self, file_path: Path, var_name: str) -> str:
+        if not file_path.is_file():
+            return ""
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+        m = re.search(
+            rf"set\(\s*{re.escape(var_name)}\s+\"?([0-9a-fA-F]{{8,64}})\"?",
+            text,
+            flags=re.MULTILINE,
+        )
+        return m.group(1) if m else ""
 
     def ensure_built(self, sha: str, require_bench: bool = True) -> BuildArtifact:
         sha = self.resolve_rev(sha)
         short = sha[:9]
-        entry = self.cache_dir / sha
+        fp = self.build_fingerprint()
+        bcfg = self.cfg["build"]
+        entry = self.cache_dir / f"{sha}-{fp}"
         master_bin = entry / "mooncake_master"
         bench_bin = entry / "master_trace_bench"
         runner_script = entry / "bench_tools" / "master_trace_runner.py"
@@ -296,43 +423,54 @@ class BuildManager:
             and (bench_ready or not require_bench)
         ):
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            meta_file.touch()
-            print(f"[build] cache hit for {short}", flush=True)
-            return BuildArtifact(
-                sha=sha,
-                short_sha=short,
-                master_bin=master_bin,
-                bench_bin=bench_bin if bench_bin.is_file() else None,
-                runner_script=runner_script if runner_script.is_file() else None,
-                gate_script=gate_script if gate_script.is_file() else None,
-                profile_dir=profile_dir if profile_dir.is_dir() else None,
-                jemalloc_linked=bool(meta.get("jemalloc_linked", False)),
-                build_seconds=0.0,
-                from_cache=True,
-            )
+            if meta.get("fingerprint") == fp:
+                meta_file.touch()
+                print(f"[build] cache hit for {short} (fp={fp})", flush=True)
+                return BuildArtifact(
+                    sha=sha,
+                    short_sha=short,
+                    fingerprint=fp,
+                    master_bin=master_bin,
+                    bench_bin=bench_bin if bench_bin.is_file() else None,
+                    runner_script=runner_script if runner_script.is_file() else None,
+                    gate_script=gate_script if gate_script.is_file() else None,
+                    profile_dir=profile_dir if profile_dir.is_dir() else None,
+                    jemalloc_linked=bool(meta.get("jemalloc_linked", False)),
+                    build_type=str(meta.get("build_type", bcfg["build_type"])),
+                    cxx_flags=str(meta.get("cxx_flags", bcfg["cxx_flags"])),
+                    build_seconds=0.0,
+                    from_cache=True,
+                )
 
         t0 = time.monotonic()
-        # Use stable worktree & build paths so ccache hits across commits even with -g.
         wt_path = self.wt_dir / "wt-active"
         build_dir = self.build_tmp_dir / "build-active"
         if wt_path.exists():
-            _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=self.src_dir, check=False)
+            _run(
+                ["git", "worktree", "remove", "--force", str(wt_path)],
+                cwd=self.src_dir,
+                check=False,
+                timeout=60,
+            )
             shutil.rmtree(wt_path, ignore_errors=True)
         shutil.rmtree(build_dir, ignore_errors=True)
 
         print(f"[build] checking out worktree {short} ...", flush=True)
-        _run(["git", "worktree", "add", "--detach", str(wt_path), sha], cwd=self.src_dir)
+        _run(["git", "worktree", "add", "--detach", str(wt_path), sha], cwd=self.src_dir, timeout=120)
         self._prepare_submodules(wt_path)
 
+        staging = self.cache_dir / f".tmp-{short}-{fp}-{os.getpid()}"
         try:
-            bcfg = self.cfg["build"]
-            env = os.environ.copy()
-            env["CCACHE_DIR"] = str(self.ccache_dir)
-            env["CCACHE_MAXSIZE"] = str(self.cfg["paths"].get("ccache_max_size", "8G"))
-            env["CCACHE_BASEDIR"] = str(wt_path)
-            env["CCACHE_NOHASHDIR"] = "true"
-            env["CCACHE_SLOPPINESS"] = "time_macros,pch_defines"
-
+            env = sanitized_subprocess_env(
+                {
+                    "CCACHE_DIR": str(self.ccache_dir),
+                    "CCACHE_MAXSIZE": str(self.cfg["paths"].get("ccache_max_size", "8G")),
+                    "CCACHE_BASEDIR": str(wt_path),
+                    "CCACHE_NOHASHDIR": "true",
+                    "CCACHE_SLOPPINESS": "time_macros,pch_defines",
+                }
+            )
+            bt_upper = str(bcfg["build_type"]).upper()
             cmake_cmd = [
                 "cmake",
                 "-S",
@@ -341,12 +479,14 @@ class BuildManager:
                 str(build_dir),
                 "-G",
                 "Ninja",
+                f"-DCMAKE_C_COMPILER={self._cc_bin}",
+                f"-DCMAKE_CXX_COMPILER={self._cxx_bin}",
                 f"-DCMAKE_BUILD_TYPE={bcfg['build_type']}",
-                f"-DCMAKE_CXX_FLAGS_RELWITHDEBINFO={bcfg['cxx_flags']}",
-                f"-DCMAKE_C_FLAGS_RELWITHDEBINFO={bcfg['c_flags']}",
+                f"-DCMAKE_CXX_FLAGS_{bt_upper}={bcfg['cxx_flags']}",
+                f"-DCMAKE_C_FLAGS_{bt_upper}={bcfg['c_flags']}",
                 "-DBUILD_UNIT_TESTS=OFF",
                 "-DBUILD_EXAMPLES=OFF",
-                "-DBUILD_BENCHMARK=ON",
+                f"-DBUILD_BENCHMARK={'ON' if require_bench else 'OFF'}",
                 "-DUSE_CUDA=OFF",
                 "-DSTORE_USE_ETCD=OFF",
                 f"-DSTORE_USE_JEMALLOC={'ON' if bcfg.get('store_use_jemalloc', True) else 'OFF'}",
@@ -354,80 +494,97 @@ class BuildManager:
                 "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
                 "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
             ]
-            # Reuse cached FetchContent sources directly when pinned versions match,
-            # avoiding slow network re-downloads while still auto-updating if upstream bumps pins.
+
+            # Strict version-verified reuse of FetchContent caches: invalidate stale
+            # pin file BEFORE re-fetching on mismatch so A->B->A switches never reuse B as A.
             ylt_cached = self.fetchcontent_dir / "yalantinglibs-src"
             ylt_pin_file = self.fetchcontent_dir / "yalantinglibs.commit"
-            find_ylt = wt_path / "mooncake-common" / "FindYLT.cmake"
-            ylt_wanted = ""
-            if find_ylt.is_file():
-                for line in find_ylt.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if "set(YLT_COMMIT " in line:
-                        ylt_wanted = line.split("YLT_COMMIT", 1)[1].strip(" )")
-                        break
-            if (
+            ylt_wanted = self._extract_cmake_pin(
+                wt_path / "mooncake-common" / "FindYLT.cmake", "YLT_COMMIT"
+            )
+            ylt_reused = (
                 (ylt_cached / "CMakeLists.txt").is_file()
-                and (not ylt_wanted or (ylt_pin_file.is_file() and ylt_pin_file.read_text().strip() == ylt_wanted))
-            ):
+                and bool(ylt_wanted)
+                and ylt_pin_file.is_file()
+                and ylt_pin_file.read_text(encoding="utf-8").strip() == ylt_wanted
+            )
+            if ylt_reused:
                 cmake_cmd.append(f"-DFETCHCONTENT_SOURCE_DIR_YALANTINGLIBS={ylt_cached}")
+            else:
+                ylt_pin_file.unlink(missing_ok=True)
 
             boost_cached = self.fetchcontent_dir / "boost_headers-src"
-            if (boost_cached / "boost").is_dir() or (boost_cached / "CMakeLists.txt").is_file():
+            boost_pin_file = self.fetchcontent_dir / "boost_headers.sha256"
+            boost_wanted = self._extract_cmake_pin(
+                wt_path / "cmake" / "Dependencies.cmake", "_boost_sha256"
+            )
+            boost_reused = (
+                (boost_cached / "boost").is_dir()
+                and bool(boost_wanted)
+                and boost_pin_file.is_file()
+                and boost_pin_file.read_text(encoding="utf-8").strip() == boost_wanted
+            )
+            if boost_reused:
                 cmake_cmd.append(f"-DFETCHCONTENT_SOURCE_DIR_BOOST_HEADERS={boost_cached}")
+            else:
+                boost_pin_file.unlink(missing_ok=True)
 
             log_dir = self.work_dir / "build-logs"
             print(f"[build] configuring {short} in {build_dir} ...", flush=True)
-            _run(cmake_cmd, env=env, log_path=log_dir / f"{short}-configure.log")
+            _run(
+                cmake_cmd,
+                env=env,
+                log_path=log_dir / f"{short}-{fp}-configure.log",
+                timeout=600,
+            )
+            # Atomically update pin files after configure succeeds with verified FetchContent sources.
+            if ylt_wanted and (ylt_cached / "CMakeLists.txt").is_file():
+                tmp_p = ylt_pin_file.with_suffix(".tmp")
+                tmp_p.write_text(ylt_wanted + "\n", encoding="utf-8")
+                os.replace(tmp_p, ylt_pin_file)
+            if boost_wanted and (boost_cached / "boost").is_dir():
+                tmp_p = boost_pin_file.with_suffix(".tmp")
+                tmp_p.write_text(boost_wanted + "\n", encoding="utf-8")
+                os.replace(tmp_p, boost_pin_file)
 
             jobs = str(bcfg.get("jobs", 64))
-            has_trace_bench = (
-                wt_path / "mooncake-store" / "benchmarks" / "master_trace_bench.cpp"
-            ).is_file()
             targets = ["mooncake_master"]
-            if has_trace_bench:
+            if require_bench:
+                if not (
+                    wt_path / "mooncake-store" / "benchmarks" / "master_trace_bench.cpp"
+                ).is_file():
+                    raise RuntimeError(
+                        f"Commit {short} does not contain master_trace_bench.cpp (PR #5893)"
+                    )
                 targets.append("master_trace_bench")
-            elif require_bench:
-                raise RuntimeError(
-                    f"Commit {short} does not contain master_trace_bench.cpp (PR #5893)"
-                )
 
             print(
                 f"[build] compiling {', '.join(targets)} ({short}, -j {jobs}) ...",
                 flush=True,
             )
             _run(
-                [
-                    "cmake",
-                    "--build",
-                    str(build_dir),
-                    "--target",
-                    *targets,
-                    "-j",
-                    jobs,
-                ],
+                ["cmake", "--build", str(build_dir), "--target", *targets, "-j", jobs],
                 env=env,
-                log_path=log_dir / f"{short}-build.log",
+                log_path=log_dir / f"{short}-{fp}-build.log",
+                timeout=1800,
             )
 
             built_master = build_dir / "mooncake-store" / "src" / "mooncake_master"
             built_bench = build_dir / "mooncake-store" / "benchmarks" / "master_trace_bench"
-            if not built_master.is_file() or (has_trace_bench and not built_bench.is_file()):
+            if not built_master.is_file() or (require_bench and not built_bench.is_file()):
                 raise RuntimeError(
                     f"Build succeeded for {short} but binaries are missing: "
                     f"master={built_master.exists()}, bench={built_bench.exists()}"
                 )
 
-            staging = self.cache_dir / f".tmp-{short}-{os.getpid()}"
             shutil.rmtree(staging, ignore_errors=True)
             staging.mkdir(parents=True, exist_ok=True)
             shutil.copy2(built_master, staging / "mooncake_master")
             bundled_bins = [built_master]
-            if built_bench.is_file():
+            if require_bench and built_bench.is_file():
                 shutil.copy2(built_bench, staging / "master_trace_bench")
                 bundled_bins.append(built_bench)
             self._bundle_build_shared_libs(bundled_bins, build_dir, staging)
-            if not self._binary_deps_resolved(staging / "mooncake_master"):
-                raise RuntimeError(f"Unresolved shared libraries in {staging / 'mooncake_master'}")
 
             tools_dst = staging / "bench_tools"
             tools_dst.mkdir(parents=True, exist_ok=True)
@@ -439,16 +596,31 @@ class BuildManager:
             if (bench_src / "profiles").is_dir():
                 shutil.copytree(bench_src / "profiles", tools_dst / "profiles")
 
+            # Remove build_dir BEFORE validating ldd so broken RPATHs are caught immediately.
+            shutil.rmtree(build_dir, ignore_errors=True)
+            if not self._binary_deps_resolved(staging / "mooncake_master"):
+                raise RuntimeError(f"Unresolved shared libraries in {staging / 'mooncake_master'}")
+            if require_bench and not self._binary_deps_resolved(staging / "master_trace_bench"):
+                raise RuntimeError(f"Unresolved shared libraries in {staging / 'master_trace_bench'}")
+
             jemalloc_ok = self._check_jemalloc(staging / "mooncake_master")
+            if bool(bcfg.get("store_use_jemalloc", True)) and not jemalloc_ok:
+                raise RuntimeError(
+                    f"store_use_jemalloc=true requested but {short} mooncake_master is not linked against libjemalloc"
+                )
+
             elapsed = round(time.monotonic() - t0, 2)
             meta = {
                 "sha": sha,
                 "short_sha": short,
+                "fingerprint": fp,
                 "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "build_seconds": elapsed,
                 "jemalloc_linked": jemalloc_ok,
-                "build_type": bcfg["build_type"],
-                "cxx_flags": bcfg["cxx_flags"],
+                "build_type": str(bcfg["build_type"]),
+                "cxx_flags": str(bcfg["cxx_flags"]),
+                "c_flags": str(bcfg["c_flags"]),
+                "compiler": self._compiler_sig,
             }
             (staging / "build_meta.json").write_text(
                 json.dumps(meta, indent=2) + "\n", encoding="utf-8"
@@ -457,42 +629,76 @@ class BuildManager:
             if entry.exists():
                 shutil.rmtree(entry, ignore_errors=True)
             staging.rename(entry)
-            self._prune_cache()
+            self.prune_work_dirs()
             print(
-                f"[build] built {short} in {elapsed:.1f}s (jemalloc={jemalloc_ok})",
+                f"[build] built {short} (fp={fp}) in {elapsed:.1f}s (jemalloc={jemalloc_ok})",
                 flush=True,
             )
             return BuildArtifact(
                 sha=sha,
                 short_sha=short,
+                fingerprint=fp,
                 master_bin=master_bin,
                 bench_bin=bench_bin if bench_bin.is_file() else None,
                 runner_script=runner_script if runner_script.is_file() else None,
                 gate_script=gate_script if gate_script.is_file() else None,
                 profile_dir=profile_dir if profile_dir.is_dir() else None,
                 jemalloc_linked=jemalloc_ok,
+                build_type=str(bcfg["build_type"]),
+                cxx_flags=str(bcfg["cxx_flags"]),
                 build_seconds=elapsed,
                 from_cache=False,
             )
         finally:
+            shutil.rmtree(staging, ignore_errors=True)
             shutil.rmtree(build_dir, ignore_errors=True)
             _run(
                 ["git", "worktree", "remove", "--force", str(wt_path)],
                 cwd=self.src_dir,
                 check=False,
+                timeout=60,
             )
             shutil.rmtree(wt_path, ignore_errors=True)
-            _run(["git", "worktree", "prune"], cwd=self.src_dir, check=False)
+            _run(["git", "worktree", "prune"], cwd=self.src_dir, check=False, timeout=60)
 
-    def _prune_cache(self) -> None:
-        keep = int(self.cfg["build"].get("binary_cache_keep", 14))
+    def prune_work_dirs(self, active_run_id: str | None = None) -> None:
+        """Bound disk growth across bin-cache/, runs/, build-logs/, and stale .tmp-* dirs."""
+        keep_bins = int(self.cfg["build"].get("binary_cache_keep", 14))
         entries = []
         for child in self.cache_dir.iterdir():
-            if not child.is_dir() or child.name.startswith("."):
+            if child.name.startswith(".tmp-"):
+                # Remove orphaned temp staging older than 2 hours.
+                if time.time() - child.stat().st_mtime > 7200:
+                    shutil.rmtree(child, ignore_errors=True)
+                continue
+            if not child.is_dir():
                 continue
             meta = child / "build_meta.json"
             mtime = meta.stat().st_mtime if meta.is_file() else child.stat().st_mtime
             entries.append((mtime, child))
         entries.sort(key=lambda x: x[0], reverse=True)
-        for _, stale in entries[keep:]:
+        for _, stale in entries[keep_bins:]:
             shutil.rmtree(stale, ignore_errors=True)
+
+        runs_dir = self.work_dir / "runs"
+        keep_runs = int(self.cfg["build"].get("runs_keep", 14))
+        if runs_dir.is_dir():
+            run_entries = [
+                (p.stat().st_mtime, p)
+                for p in runs_dir.iterdir()
+                if p.is_dir() and p.name != active_run_id
+            ]
+            run_entries.sort(key=lambda x: x[0], reverse=True)
+            for _, stale in run_entries[keep_runs:]:
+                shutil.rmtree(stale, ignore_errors=True)
+
+        log_dir = self.work_dir / "build-logs"
+        keep_logs = int(self.cfg["build"].get("build_logs_keep", 40))
+        if log_dir.is_dir():
+            logs = sorted(
+                (p for p in log_dir.iterdir() if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for stale in logs[keep_logs:]:
+                stale.unlink(missing_ok=True)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Isolated post-gate telemetry (RSS, Prometheus metrics, eviction logs) and
-rootless 99Hz SIGPROF CPU hotspot profiling + interactive Diff FlameGraph SVG.
+"""Isolated post-gate telemetry (synchronized RSS/key-count B/key, Prometheus
+/metrics, eviction pass logs) and separate rootless 99Hz SIGPROF CPU hotspot
+profiling + interactive Diff FlameGraph SVG.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from scripts.build_manager import sanitized_subprocess_env
 
 
 SUBSYSTEM_RULES: list[tuple[str, list[str]]] = [
@@ -186,7 +189,6 @@ def classify_symbol(sym: str) -> str:
 
 
 def shorten_symbol(sym: str, max_len: int = 86) -> str:
-    # Collapse verbose template arguments while keeping outer class::method legible.
     s = re.sub(r"std::__cxx11::basic_string<[^>]+>", "std::string", sym)
     s = re.sub(r"std::vector<([^,>]+),\s*std::allocator<[^>]+>>", r"std::vector<\1>", s)
     if len(s) <= max_len:
@@ -214,16 +216,18 @@ def parse_proc_status_rss(pid: int) -> tuple[int, int]:
     return rss, hwm
 
 
-def scrape_prometheus_metrics(metrics_port: int) -> dict[str, float]:
-    """Scrape Mooncake Master /metrics endpoint into a metric_name -> float dict."""
+def scrape_prometheus_metrics(metrics_port: int) -> dict[str, float] | None:
+    """Scrape Mooncake Master /metrics endpoint. Returns None on HTTP or network failure."""
     out: dict[str, float] = {}
     conn = http.client.HTTPConnection("127.0.0.1", metrics_port, timeout=1.0)
     try:
         conn.request("GET", "/metrics")
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
+        if resp.status != 200:
+            return None
     except OSError:
-        return out
+        return None
     finally:
         conn.close()
 
@@ -235,7 +239,6 @@ def scrape_prometheus_metrics(metrics_port: int) -> dict[str, float]:
         if len(parts) < 2:
             continue
         raw_name, raw_val = parts[0], parts[1]
-        # Only capture unlabeled scalar metrics for totals.
         if "{" in raw_name:
             continue
         try:
@@ -254,29 +257,38 @@ _EVICT_RESULT_RE = re.compile(
 )
 
 
-def _parse_glog_ts(line: str) -> float | None:
+def _parse_glog_ts(line: str, year: int) -> tuple[float, int] | None:
+    """Parse glog MMDD HH:MM:SS.uuuuuu with leap-year and Dec 31 -> Jan 1 awareness."""
     m = _GLOG_TS_RE.match(line)
     if not m:
         return None
     mmdd, hms = m.group(1), m.group(2)
     try:
-        dt = datetime.strptime(f"2026{mmdd} {hms}", "%Y%m%d %H:%M:%S.%f")
-        return dt.timestamp()
+        dt = datetime.strptime(f"{year}{mmdd} {hms}", "%Y%m%d %H:%M:%S.%f")
+        return dt.timestamp(), int(mmdd)
     except ValueError:
         return None
 
 
-def parse_eviction_log(log_path: Path) -> dict[str, Any]:
+def parse_eviction_log(log_path: Path, base_year: int | None = None) -> dict[str, Any]:
+    """Parse [EVICT-TRIGGER] -> [EVICT-RESULT] durations and scan stats,
+    correctly handling midnight, leap day (02/29), and year rollover (12/31 -> 01/01).
+    """
+    empty = {
+        "evict_passes": 0,
+        "evict_timed_passes": 0,
+        "evict_pass_avg_ms": None,
+        "evict_pass_max_ms": None,
+        "scan_ratio_avg": None,
+        "scan_ratio_max": None,
+        "moved_pct_avg": None,
+        "total_evicted_objects": 0,
+    }
     if not log_path.is_file():
-        return {
-            "evict_passes": 0,
-            "evict_pass_avg_ms": 0.0,
-            "evict_pass_max_ms": 0.0,
-            "scan_ratio_avg": 0.0,
-            "scan_ratio_max": 0.0,
-            "moved_pct_avg": 0.0,
-            "total_evicted_objects": 0,
-        }
+        return empty
+
+    cur_year = base_year if base_year is not None else datetime.now().year
+    last_mmdd: int | None = None
     start_ts: float | None = None
     durations_ms: list[float] = []
     scan_ratios: list[float] = []
@@ -285,11 +297,22 @@ def parse_eviction_log(log_path: Path) -> dict[str, Any]:
     passes = 0
 
     for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if "[EVICT-TRIGGER]" in line or "[EVICT-WORKERS]" in line:
-            ts = _parse_glog_ts(line)
-            if ts is not None and (start_ts is None or "[EVICT-TRIGGER]" in line):
+        parsed = _parse_glog_ts(line, cur_year)
+        ts: float | None = None
+        if parsed is not None:
+            ts, mmdd = parsed
+            if last_mmdd is not None and last_mmdd >= 1201 and mmdd <= 131:
+                cur_year += 1
+                reparsed = _parse_glog_ts(line, cur_year)
+                if reparsed is not None:
+                    ts, mmdd = reparsed
+            last_mmdd = mmdd
+
+        if "[EVICT-TRIGGER]" in line:
+            if ts is not None:
                 start_ts = ts
             continue
+
         m = _EVICT_RESULT_RE.search(line)
         if m:
             passes += 1
@@ -301,20 +324,20 @@ def parse_eviction_log(log_path: Path) -> dict[str, Any]:
                 scan_ratios.append(visited / evicted)
             if visited > 0:
                 moved_pcts.append(moved / visited * 100.0)
-            end_ts = _parse_glog_ts(line)
-            if start_ts is not None and end_ts is not None and end_ts >= start_ts:
-                dur = (end_ts - start_ts) * 1000.0
-                if dur < 600_000.0:
+            if start_ts is not None and ts is not None and ts >= start_ts:
+                dur = (ts - start_ts) * 1000.0
+                if dur < 3_600_000.0:
                     durations_ms.append(dur)
             start_ts = None
 
     return {
         "evict_passes": passes,
-        "evict_pass_avg_ms": round(sum(durations_ms) / len(durations_ms), 2) if durations_ms else 0.0,
-        "evict_pass_max_ms": round(max(durations_ms), 2) if durations_ms else 0.0,
-        "scan_ratio_avg": round(sum(scan_ratios) / len(scan_ratios), 3) if scan_ratios else 0.0,
-        "scan_ratio_max": round(max(scan_ratios), 3) if scan_ratios else 0.0,
-        "moved_pct_avg": round(sum(moved_pcts) / len(moved_pcts), 2) if moved_pcts else 0.0,
+        "evict_timed_passes": len(durations_ms),
+        "evict_pass_avg_ms": round(sum(durations_ms) / len(durations_ms), 2) if durations_ms else None,
+        "evict_pass_max_ms": round(max(durations_ms), 2) if durations_ms else None,
+        "scan_ratio_avg": round(sum(scan_ratios) / len(scan_ratios), 3) if scan_ratios else None,
+        "scan_ratio_max": round(max(scan_ratios), 3) if scan_ratios else None,
+        "moved_pct_avg": round(sum(moved_pcts) / len(moved_pcts), 2) if moved_pcts else None,
         "total_evicted_objects": total_evicted,
     }
 
@@ -354,9 +377,10 @@ def run_observed_pass(
     metrics_port: int,
     sampler_so: Path | None = None,
     amplify_override: int | None = None,
+    bench_timeout: int = 3600,
 ) -> dict[str, Any]:
-    """Run one standalone Master + bench pass to collect RSS, /metrics,
-    eviction stats, and optional 99Hz SIGPROF call stacks.
+    """Run one standalone Master + bench pass to collect synchronized RSS/key-count
+    telemetry, /metrics, eviction logs, OR (when sampler_so is set) 99Hz SIGPROF stacks.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     master_log = out_dir / "master.log"
@@ -380,16 +404,18 @@ def run_observed_pass(
     m_numa = bench_cfg.get("master_numa_node")
     b_numa = bench_cfg.get("bench_numa_node")
     if numactl and m_numa is not None:
-        master_cmd = [numactl, f"--cpunodebind={m_numa}", f"--membind={m_numa}", *master_cmd]
-    env = os.environ.copy()
+        master_cmd = [numactl, f"--cpunodebind={int(m_numa)}", f"--membind={int(m_numa)}", *master_cmd]
+
+    env = sanitized_subprocess_env()
     if sampler_so is not None and sampler_so.is_file():
         sampler_dir.mkdir(parents=True, exist_ok=True)
-        for stale in ("done.marker", "samples.bin", "maps.txt"):
+        for stale in ("done.marker", "done.marker.tmp", "samples.bin", "maps.txt"):
             (sampler_dir / stale).unlink(missing_ok=True)
         prev_preload = env.get("LD_PRELOAD", "")
         env["LD_PRELOAD"] = f"{sampler_so}:{prev_preload}" if prev_preload else str(sampler_so)
         env["STACK_SAMPLER_OUT"] = str(sampler_dir)
         env["STACK_SAMPLER_HZ"] = "99"
+        env["STACK_SAMPLER_TARGET"] = master_bin.name
 
     amplify = amplify_override if amplify_override is not None else int(profile_cfg["amplify"])
     bench_cmd = [
@@ -407,20 +433,12 @@ def run_observed_pass(
         f"--result_file={result_file}",
     ]
     if numactl and b_numa is not None:
-        bench_cmd = [numactl, f"--cpunodebind={b_numa}", f"--membind={b_numa}", *bench_cmd]
+        bench_cmd = [numactl, f"--cpunodebind={int(b_numa)}", f"--membind={int(b_numa)}", *bench_cmd]
 
     stop_poll = threading.Event()
-    telemetry: dict[str, Any] = {
-        "peak_rss_bytes": 0,
-        "peak_hwm_bytes": 0,
-        "peak_key_count": 0,
-        "peak_util_pct": 0.0,
-        "peak_allocated_bytes": 0,
-        "capacity_bytes": 0,
-        "alloc_fail": 0,
-        "partial_alloc": 0,
-        "samples": 0,
-    }
+    # Store synchronized (rss_bytes, hwm_bytes, key_count, alloc_bytes, cap_bytes, alloc_fail, partial_alloc)
+    snapshots: list[tuple[int, int, int, int, int, int, int]] = []
+    run_year = datetime.now().year
 
     with open(master_log, "w", encoding="utf-8") as mlog:
         mproc = subprocess.Popen(
@@ -431,34 +449,23 @@ def run_observed_pass(
             start_new_session=True,
         )
 
+    def _capture_snapshot() -> None:
+        rss, hwm = parse_proc_status_rss(mproc.pid)
+        metrics = scrape_prometheus_metrics(metrics_port)
+        if metrics is None:
+            return
+        keys = int(metrics.get("master_key_count", 0.0))
+        alloc = int(metrics.get("master_allocated_bytes", 0.0))
+        cap = int(metrics.get("master_total_capacity_bytes", 0.0))
+        af = int(metrics.get("master_put_start_alloc_failures_total", 0.0))
+        pa = int(metrics.get("master_put_start_partial_allocations_total", 0.0))
+        snapshots.append((rss, hwm, keys, alloc, cap, af, pa))
+
     def _poll_loop() -> None:
         while not stop_poll.is_set():
             if mproc.poll() is not None:
                 break
-            rss, hwm = parse_proc_status_rss(mproc.pid)
-            telemetry["peak_rss_bytes"] = max(telemetry["peak_rss_bytes"], rss)
-            telemetry["peak_hwm_bytes"] = max(telemetry["peak_hwm_bytes"], hwm)
-            metrics = scrape_prometheus_metrics(metrics_port)
-            if metrics:
-                telemetry["samples"] += 1
-                keys = int(metrics.get("master_key_count", 0.0))
-                alloc = int(metrics.get("master_allocated_bytes", 0.0))
-                cap = int(metrics.get("master_total_capacity_bytes", 0.0))
-                telemetry["peak_key_count"] = max(telemetry["peak_key_count"], keys)
-                telemetry["peak_allocated_bytes"] = max(telemetry["peak_allocated_bytes"], alloc)
-                telemetry["capacity_bytes"] = max(telemetry["capacity_bytes"], cap)
-                if cap > 0:
-                    telemetry["peak_util_pct"] = max(
-                        telemetry["peak_util_pct"], alloc / cap * 100.0
-                    )
-                telemetry["alloc_fail"] = max(
-                    telemetry["alloc_fail"],
-                    int(metrics.get("master_put_start_alloc_failures_total", 0.0)),
-                )
-                telemetry["partial_alloc"] = max(
-                    telemetry["partial_alloc"],
-                    int(metrics.get("master_put_start_partial_allocations_total", 0.0)),
-                )
+            _capture_snapshot()
             stop_poll.wait(0.25)
 
     poll_thread = threading.Thread(target=_poll_loop, daemon=True)
@@ -470,53 +477,43 @@ def run_observed_pass(
                 bench_cmd,
                 stdout=blog,
                 stderr=subprocess.STDOUT,
+                env=sanitized_subprocess_env(),
                 text=True,
+                timeout=bench_timeout,
                 check=False,
             )
-        # Final snapshot right at benchmark completion before stopping master.
-        rss, hwm = parse_proc_status_rss(mproc.pid)
-        telemetry["peak_rss_bytes"] = max(telemetry["peak_rss_bytes"], rss)
-        telemetry["peak_hwm_bytes"] = max(telemetry["peak_hwm_bytes"], hwm)
-        final_metrics = scrape_prometheus_metrics(metrics_port)
-        if final_metrics:
-            telemetry["peak_key_count"] = max(
-                telemetry["peak_key_count"], int(final_metrics.get("master_key_count", 0.0))
-            )
-            alloc = int(final_metrics.get("master_allocated_bytes", 0.0))
-            cap = int(final_metrics.get("master_total_capacity_bytes", 0.0))
-            if cap > 0:
-                telemetry["peak_util_pct"] = max(telemetry["peak_util_pct"], alloc / cap * 100.0)
-            telemetry["alloc_fail"] = max(
-                telemetry["alloc_fail"],
-                int(final_metrics.get("master_put_start_alloc_failures_total", 0.0)),
-            )
-            telemetry["partial_alloc"] = max(
-                telemetry["partial_alloc"],
-                int(final_metrics.get("master_put_start_partial_allocations_total", 0.0)),
-            )
 
+        # Stop polling thread FIRST to eliminate any race with final snapshot.
         stop_poll.set()
-        poll_thread.join(timeout=2.0)
+        poll_thread.join(timeout=5.0)
+        if mproc.poll() is None:
+            _capture_snapshot()
 
-        # Flush SIGPROF sampler explicitly before terminating master.
+        # Flush SIGPROF sampler via SIGUSR1 before terminating master.
+        sampler_flushed = False
         if sampler_so is not None and sampler_so.is_file() and mproc.poll() is None:
             try:
                 os.kill(mproc.pid, signal.SIGUSR1)
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 8.0
                 while time.monotonic() < deadline and not (sampler_dir / "done.marker").is_file():
                     time.sleep(0.05)
+                sampler_flushed = (sampler_dir / "done.marker").is_file()
             except ProcessLookupError:
-                pass
+                sampler_flushed = (sampler_dir / "done.marker").is_file()
 
         if bproc.returncode != 0:
             tail = bench_log.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
             raise RuntimeError(
                 f"Observed bench run failed ({bproc.returncode}):\n" + "\n".join(tail)
             )
+        if sampler_so is not None and sampler_so.is_file() and not sampler_flushed:
+            raise RuntimeError(
+                f"SIGPROF sampler did not produce done.marker within timeout in {sampler_dir}"
+            )
     finally:
         stop_poll.set()
         if poll_thread.is_alive():
-            poll_thread.join(timeout=2.0)
+            poll_thread.join(timeout=5.0)
         if mproc.poll() is None:
             try:
                 os.killpg(mproc.pid, signal.SIGTERM)
@@ -528,19 +525,41 @@ def run_observed_pass(
                     pass
                 mproc.wait(timeout=5)
 
-    peak_mem = max(telemetry["peak_rss_bytes"], telemetry["peak_hwm_bytes"])
-    peak_keys = telemetry["peak_key_count"]
-    bytes_per_key = round(peak_mem / peak_keys, 1) if peak_keys > 0 else 0.0
-    evict = parse_eviction_log(master_log)
+    evict = parse_eviction_log(master_log, base_year=run_year)
+    if snapshots:
+        peak_rss = max(s[0] for s in snapshots)
+        peak_hwm = max(s[1] for s in snapshots)
+        peak_mem = max(peak_rss, peak_hwm)
+        peak_keys = max(s[2] for s in snapshots)
+        # Synchronized B/key computed from the snapshot where key_count reached its peak
+        # (same timestamp RSS / same timestamp key_count — avoids cross-time peak division).
+        peak_key_snap = max(snapshots, key=lambda s: s[2])
+        sync_bpk = (
+            round(peak_key_snap[0] / peak_key_snap[2], 1)
+            if peak_key_snap[2] > 0 and peak_key_snap[0] > 0
+            else None
+        )
+        util_vals = [s[3] / s[4] * 100.0 for s in snapshots if s[4] > 0]
+        peak_util = round(max(util_vals), 2) if util_vals else None
+        alloc_fail = max(s[5] for s in snapshots)
+        partial_alloc = max(s[6] for s in snapshots)
+    else:
+        peak_mem = 0
+        peak_keys = 0
+        sync_bpk = None
+        peak_util = None
+        alloc_fail = None
+        partial_alloc = None
 
     summary: dict[str, Any] = {
-        "peak_rss_bytes": peak_mem,
-        "peak_rss_gib": round(peak_mem / (1024**3), 3),
-        "peak_key_count": peak_keys,
-        "bytes_per_key": bytes_per_key,
-        "peak_util_pct": round(telemetry["peak_util_pct"], 2),
-        "alloc_fail": telemetry["alloc_fail"],
-        "partial_alloc": telemetry["partial_alloc"],
+        "telemetry_samples": len(snapshots),
+        "peak_rss_bytes": peak_mem if snapshots else None,
+        "peak_rss_gib": round(peak_mem / (1024**3), 3) if snapshots else None,
+        "peak_key_count": peak_keys if snapshots else None,
+        "bytes_per_key": sync_bpk,
+        "peak_util_pct": peak_util,
+        "alloc_fail": alloc_fail,
+        "partial_alloc": partial_alloc,
         **evict,
     }
     if result_file.is_file():
@@ -557,7 +576,6 @@ def run_observed_pass(
 
 
 def _parse_maps(maps_path: Path) -> list[tuple[int, int, int, str]]:
-    """Return sorted list of (start, end, file_offset, pathname) for executable mappings."""
     mappings: list[tuple[int, int, int, str]] = []
     if not maps_path.is_file():
         return mappings
@@ -585,11 +603,15 @@ def _read_samples_bin(bin_path: Path) -> list[list[int]]:
     data = bin_path.read_bytes()
     pos = 0
     n = len(data)
-    while pos + 4 <= n:
+    while pos < n:
+        if pos + 4 > n:
+            raise RuntimeError(f"Truncated sample header in {bin_path} at byte {pos}/{n}")
         (depth,) = struct.unpack_from("<I", data, pos)
         pos += 4
         if depth == 0 or depth > 64 or pos + depth * 8 > n:
-            break
+            raise RuntimeError(
+                f"Corrupted or truncated sample record in {bin_path} at byte {pos}/{n} (depth={depth})"
+            )
         pcs = list(struct.unpack_from(f"<{depth}Q", data, pos))
         pos += depth * 8
         stacks.append(pcs)
@@ -604,17 +626,13 @@ def _elf_is_pie_or_dyn(path: str) -> bool:
             hdr = f.read(18)
         if len(hdr) >= 18 and hdr[:4] == b"\x7fELF":
             e_type = struct.unpack_from("<H", hdr, 16)[0]
-            return e_type == 3  # ET_DYN (PIE or shared object)
+            return e_type == 3
     except OSError:
         pass
     return False
 
 
 def _load_nm_symbols(path: str, dynamic: bool = False) -> tuple[list[int], list[int], list[str]]:
-    """Return (addrs, sizes, names) from `nm -C -S --defined-only -n`.
-    Using exact symbol sizes prevents misattributing unexported internal
-    functions in stripped libraries (e.g. libc start_thread) to nearby exports.
-    """
     cmd = ["nm", "-C", "-S", "--defined-only", "-n"]
     if dynamic:
         cmd.insert(1, "-D")
@@ -659,15 +677,12 @@ def _load_nm_symbols(path: str, dynamic: bool = False) -> tuple[list[int], list[
 
 
 def _symbolize_module(path: str, rel_addrs: set[int]) -> dict[int, str]:
-    """Fast ELF symbol-table resolution matching Linux perf semantics with exact
-    symbol-size bounds for stripped shared libraries.
-    """
     resolved: dict[int, str] = {}
     if not rel_addrs or not os.path.isfile(path):
         return resolved
 
     addr_list = sorted(rel_addrs)
-    for dynamic, fallback_dist in ((False, 0x40000), (True, 0x200)):
+    for dynamic, fallback_dist in ((False, 0x8000), (True, 0x200)):
         unresolved = [a for a in addr_list if a not in resolved]
         if not unresolved:
             break
@@ -693,12 +708,57 @@ def _symbolize_module(path: str, rel_addrs: set[int]) -> dict[int, str]:
     return resolved
 
 
+def _parse_done_marker(marker_path: Path) -> tuple[int, int]:
+    """Parse done.marker and return (expected_samples, expected_bytes).
+    Raises RuntimeError if missing, malformed, or declaring zero samples/bytes.
+    """
+    if not marker_path.is_file():
+        raise RuntimeError(f"Missing done.marker at {marker_path}; refusing incomplete profile")
+    meta: dict[str, int] = {}
+    for raw_line in marker_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if "=" in line:
+            k, v = line.split("=", 1)
+            try:
+                meta[k.strip()] = int(v.strip())
+            except ValueError as exc:
+                raise RuntimeError(f"Malformed done.marker entry '{line}' in {marker_path}") from exc
+    if "samples" not in meta or "bytes" not in meta:
+        raise RuntimeError(f"Incomplete done.marker in {marker_path}: missing samples/bytes fields")
+    expected_samples = meta["samples"]
+    expected_bytes = meta["bytes"]
+    if expected_samples <= 0 or expected_bytes <= 0:
+        raise RuntimeError(
+            f"Empty profile recorded in {marker_path} (samples={expected_samples}, bytes={expected_bytes})"
+        )
+    return expected_samples, expected_bytes
+
+
 def symbolize_sampler_dir(sampler_dir: Path) -> Counter[str]:
-    """Convert raw samples.bin + maps.txt into folded stack counts ('a;b;c' -> count)."""
-    maps = _parse_maps(sampler_dir / "maps.txt")
-    raw_stacks = _read_samples_bin(sampler_dir / "samples.bin")
-    if not maps or not raw_stacks:
-        return Counter()
+    """Convert raw samples.bin + maps.txt into full-symbol folded stacks.
+    Requires done.marker with matching exact sample count and byte length,
+    rejecting missing, empty, or whole-record-boundary truncated files.
+    """
+    expected_samples, expected_bytes = _parse_done_marker(sampler_dir / "done.marker")
+    maps_path = sampler_dir / "maps.txt"
+    samples_path = sampler_dir / "samples.bin"
+    if not samples_path.is_file():
+        raise RuntimeError(f"Missing samples.bin in {sampler_dir}")
+    actual_bytes = samples_path.stat().st_size
+    if actual_bytes == 0 or actual_bytes != expected_bytes:
+        raise RuntimeError(
+            f"samples.bin byte-length mismatch in {sampler_dir}: "
+            f"actual={actual_bytes} != expected={expected_bytes}"
+        )
+    maps = _parse_maps(maps_path)
+    if not maps:
+        raise RuntimeError(f"Missing or empty maps.txt in {sampler_dir}")
+    raw_stacks = _read_samples_bin(samples_path)
+    if len(raw_stacks) != expected_samples:
+        raise RuntimeError(
+            f"samples.bin record-count mismatch in {sampler_dir}: "
+            f"actual={len(raw_stacks)} != expected={expected_samples}"
+        )
 
     starts = [m[0] for m in maps]
     pie_cache: dict[str, bool] = {}
@@ -734,14 +794,13 @@ def symbolize_sampler_dir(sampler_dir: Path) -> Counter[str]:
 
     folded: Counter[str] = Counter()
     for frames in mapped_stacks:
-        # raw pcs are [leaf, caller, ..., root]; folded format is root;...;leaf.
         names: list[str] = []
         for path, rel in reversed(frames):
             if path.startswith("["):
                 name = path
             else:
                 name = sym_table.get((path, rel), f"[{os.path.basename(path)}]")
-            names.append(shorten_symbol(name.replace(";", ":"), max_len=110))
+            names.append(name.replace(";", ":"))
         if names:
             folded[";".join(names)] += 1
 
@@ -755,7 +814,9 @@ def symbolize_sampler_dir(sampler_dir: Path) -> Counter[str]:
 def analyze_folded_pair(
     base_folded: Counter[str], cur_folded: Counter[str]
 ) -> dict[str, Any]:
-    """Compute subsystem breakdown, top self/inclusive hotspots, and A/B deltas."""
+    """Compute subsystem breakdown, top self/inclusive hotspots, and A/B deltas
+    (in percentage points, pp) using full symbol names before truncating for display.
+    """
     base_total = sum(base_folded.values())
     cur_total = sum(cur_folded.values())
 
@@ -799,7 +860,7 @@ def analyze_folded_pair(
     top_self = sorted(cur_self.items(), key=lambda x: x[1], reverse=True)[:20]
     top_self_rows = [
         {
-            "function": fn,
+            "function": shorten_symbol(fn, max_len=100),
             "self_pct": round(pct, 2),
             "inc_pct": round(cur_inc.get(fn, pct), 2),
             "delta_self_pct": round(pct - base_self.get(fn, 0.0), 2),
@@ -807,7 +868,6 @@ def analyze_folded_pair(
         for fn, pct in top_self
     ]
 
-    # Focus inclusive hotspots on mooncake / coro_rpc / struct_pack / allocator cores.
     core_inc = [
         (fn, pct)
         for fn, pct in cur_inc.items()
@@ -819,7 +879,7 @@ def analyze_folded_pair(
     core_inc.sort(key=lambda x: x[1], reverse=True)
     top_inc_rows = [
         {
-            "function": fn,
+            "function": shorten_symbol(fn, max_len=100),
             "inc_pct": round(pct, 2),
             "self_pct": round(cur_self.get(fn, 0.0), 2),
             "delta_inc_pct": round(pct - base_inc.get(fn, 0.0), 2),
@@ -830,7 +890,7 @@ def analyze_folded_pair(
     all_fns = set(base_self) | set(cur_self)
     deltas = [
         {
-            "function": fn,
+            "function": shorten_symbol(fn, max_len=100),
             "base_pct": round(base_self.get(fn, 0.0), 2),
             "cur_pct": round(cur_self.get(fn, 0.0), 2),
             "delta_pct": round(cur_self.get(fn, 0.0) - base_self.get(fn, 0.0), 2),
@@ -858,13 +918,12 @@ def analyze_folded_pair(
     }
 
 
-def _diff_color(delta_pct: float) -> str:
-    """Brendan Gregg style diff flamegraph palette: red = hotter, blue = cooler."""
-    if abs(delta_pct) < 0.05:
+def _diff_color(delta_pp: float) -> str:
+    if abs(delta_pp) < 0.05:
         return "rgb(238,238,238)"
-    mag = min(abs(delta_pct) / 5.0, 1.0)
+    mag = min(abs(delta_pp) / 5.0, 1.0)
     shade = int(235 - mag * 155)
-    if delta_pct > 0:
+    if delta_pp > 0:
         return f"rgb(245,{shade},{shade})"
     return f"rgb({shade},{shade},245)"
 
@@ -875,12 +934,15 @@ def render_diff_flamegraph_svg(
     title: str,
     out_svg: Path,
     width: int = 1280,
-) -> None:
-    """Render a self-contained interactive Diff FlameGraph SVG (hover + search)."""
-    base_total = max(sum(base_folded.values()), 1)
-    cur_total = max(sum(cur_folded.values()), 1)
+) -> bool:
+    """Render a self-contained interactive Diff FlameGraph SVG with click-to-zoom.
+    Returns False if either side lacks sufficient samples.
+    """
+    base_total = sum(base_folded.values())
+    cur_total = sum(cur_folded.values())
+    if base_total == 0 or cur_total == 0:
+        return False
 
-    # Build trie of (prefix_tuple) -> [base_pct, cur_pct]
     node_base: defaultdict[tuple[str, ...], float] = defaultdict(float)
     node_cur: defaultdict[tuple[str, ...], float] = defaultdict(float)
     children: defaultdict[tuple[str, ...], set[tuple[str, ...]]] = defaultdict(set)
@@ -907,7 +969,6 @@ def render_diff_flamegraph_svg(
                 node_base[nxt] += pct
             prefix = nxt
 
-    # Lay out rectangles bottom-up.
     rects: list[tuple[int, float, float, str, float, float]] = []
     max_depth = 0
     pad_x = 12.0
@@ -919,14 +980,14 @@ def render_diff_flamegraph_svg(
             max_depth = depth
         cur_p = node_cur.get(node, 0.0)
         base_p = node_base.get(node, 0.0)
-        label = "all" if not node else node[-1]
+        label = "all" if not node else shorten_symbol(node[-1], max_len=110)
         rects.append((depth, x0, w, label, cur_p, cur_p - base_p))
 
         kids = sorted(children.get(node, set()), key=lambda k: k[-1])
         cursor = x0
         for kid in kids:
             kid_pct = node_cur.get(kid, 0.0)
-            if kid_pct < 0.15:  # prune tiny <0.15% slivers for crispness
+            if kid_pct < 0.15:
                 continue
             kw = usable_w * (kid_pct / 100.0)
             if kw < 1.2:
@@ -942,7 +1003,7 @@ def render_diff_flamegraph_svg(
     height = top_margin + (max_depth + 2) * row_h + bottom_margin
 
     svg_lines = [
-        f'<?xml version="1.0" standalone="no"?>',
+        '<?xml version="1.0" standalone="no"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">',
         "<style>",
@@ -956,16 +1017,16 @@ def render_diff_flamegraph_svg(
         f'<rect x="0" y="0" width="{width}" height="{height}" fill="#fafafa"/>',
         f'<text class="title" x="{pad_x}" y="22">{html.escape(title)}</text>',
         f'<text class="subtitle" x="{pad_x}" y="39">'
-        f"Width = current CPU% ({sum(cur_folded.values())} samples) | "
-        f"Color = delta vs base ({sum(base_folded.values())} samples): "
+        f"Width = current CPU% ({cur_total} samples) | "
+        f"Color = delta vs base ({base_total} samples, in pp): "
         f"red = increased, blue = decreased</text>",
     ]
 
-    for depth, x0, w, label, cur_p, delta_p in rects:
+    for depth, x0, w, label, cur_p, delta_pp in rects:
         y = height - bottom_margin - (depth + 1) * row_h
-        fill = _diff_color(delta_p)
-        sign = "+" if delta_p >= 0 else ""
-        tip = f"{label} — cur {cur_p:.2f}% ({sign}{delta_p:.2f}% vs base)"
+        fill = _diff_color(delta_pp)
+        sign = "+" if delta_pp >= 0 else ""
+        tip = f"{label} — cur {cur_p:.2f}% ({sign}{delta_pp:.2f}pp vs base)"
         max_chars = int((w - 6) / 6.6)
         short = ""
         if max_chars >= 4:
@@ -1022,3 +1083,4 @@ def render_diff_flamegraph_svg(
     )
     out_svg.parent.mkdir(parents=True, exist_ok=True)
     out_svg.write_text("\n".join(svg_lines) + "\n", encoding="utf-8")
+    return True

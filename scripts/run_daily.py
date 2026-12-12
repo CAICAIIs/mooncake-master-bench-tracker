@@ -1,32 +1,42 @@
 #!/usr/bin/env python3
 """Main orchestrator for the Mooncake Master Daily/Weekly A/B Benchmark Tracker.
 
-Flow:
-1. Acquire flock & wait for clean host load
-2. Sync upstream/main & resolve (base, head) commits
-3. Build/reuse cached mooncake_master & master_trace_bench (ccache + jemalloc + RelWithDebInfo)
-4. Run clean interleaved A/B gate across all configured profiles (reusing upstream master_trace_runner.py)
-5. On REGRESSION: re-run to confirm; if confirmed and multiple store commits exist, auto-bisect
-6. Run isolated post-gate telemetry & 99Hz SIGPROF CPU profiling pass + Diff FlameGraph SVG
-7. Append history/history.jsonl, plot trend charts, run evidence-bound triage, render English Markdown
-8. Push artifacts to tracker repo & update/post rolling monthly upstream GitHub Issue
+Key reliability invariants:
+- `--dry-run` and `--smoke` write exclusively to isolated preview dirs and NEVER
+  mutate formal `history/history.jsonl`, `reports/`, or `docs/`.
+- Formal baseline (`history.jsonl`) is updated atomically via temp+fsync+replace
+  and only finalized after artifact publishing succeeds.
+- Regression confirmation requires the SAME gated metric(s) to reproduce across
+  two independent passes; conflicting `regression -> pass` yields `inconclusive`.
+- Automated `git bisect` only shrinks bounds on clean `pass` / matching `regression`;
+  any `invalid`, `inconclusive`, or step-budget exhaustion yields `unresolved` with
+  a suspect range rather than misattributing an untested commit.
+- Memory/eviction telemetry runs cleanly WITHOUT `LD_PRELOAD`; 99Hz `SIGPROF`
+  profiling runs in a separate isolated pass so RSS / `B/key` stay comparable.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
 import platform
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -35,7 +45,11 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.build_manager import BuildArtifact, BuildManager  # noqa: E402
+from scripts.build_manager import (  # noqa: E402
+    BuildArtifact,
+    BuildManager,
+    sanitized_subprocess_env,
+)
 from scripts.llm_triage import generate_triage  # noqa: E402
 from scripts.perf_profiler import (  # noqa: E402
     analyze_folded_pair,
@@ -57,20 +71,75 @@ from scripts.render_report import (  # noqa: E402
     render_tracking_issue_body,
 )
 
+VALID_VERDICTS = ("pass", "regression", "inconclusive", "invalid")
+VERDICT_EXIT_MAP = {"pass": 0, "regression": 1, "invalid": 2, "inconclusive": 3}
 VERDICT_PRIORITY = ("invalid", "regression", "inconclusive", "pass")
 
 
 def worst_verdict(verdicts: list[str]) -> str:
+    if not verdicts:
+        return "invalid"
+    if any(v not in VALID_VERDICTS for v in verdicts):
+        return "invalid"
     for v in VERDICT_PRIORITY:
         if v in verdicts:
             return v
     return "invalid"
 
 
-def pct_delta(base: float, cur: float) -> float:
-    if base <= 0:
-        return 0.0
+def pct_delta(base: float | None, cur: float | None) -> float | None:
+    if base is None or cur is None or base <= 0:
+        return None
     return round((cur - base) / base * 100.0, 2)
+
+
+def extract_regressed_metrics(gate: dict[str, Any]) -> list[str]:
+    """Extract the exact gated metric names that triggered `regression` from
+    upstream master_trace_gate.py JSON output.
+    """
+    regressed: list[str] = []
+    if gate.get("rps_verdict") == "regression":
+        regressed.append("ops_per_second")
+    if gate.get("read_evicted_verdict") == "regression":
+        regressed.append("read_evicted_pct")
+    op_metrics = gate.get("op_metrics")
+    if isinstance(op_metrics, dict):
+        for op, info in op_metrics.items():
+            if not isinstance(info, dict):
+                continue
+            # Strictly ignore advisory (non-gated) latency metrics.
+            if info.get("gated") is not True:
+                continue
+            if info.get("p50_verdict") == "regression":
+                regressed.append(f"{op}_p50")
+            if info.get("p99_verdict") == "regression":
+                regressed.append(f"{op}_p99")
+    return sorted(set(regressed))
+
+
+def resolve_confirmation(
+    verdict1: str,
+    gate1: dict[str, Any],
+    verdict2: str,
+    gate2: dict[str, Any],
+) -> tuple[str, bool, list[str]]:
+    """Combine initial A/B pass and confirmation pass into
+    (final_verdict, confirmed_regression, shared_regressed_metrics).
+    """
+    if verdict2 == "invalid":
+        return "invalid", False, []
+    if verdict1 != "regression":
+        return verdict1, False, []
+    if verdict2 == "regression":
+        m1 = set(extract_regressed_metrics(gate1))
+        m2 = set(extract_regressed_metrics(gate2))
+        shared = sorted(m1 & m2)
+        if shared:
+            return "regression", True, shared
+        # Different metrics regressed across the two passes -> noisy host, not confirmed.
+        return "inconclusive", False, []
+    # Regression followed by pass or inconclusive -> conflicting, never silently mask as PASS.
+    return "inconclusive", False, []
 
 
 def _port_free(port: int) -> bool:
@@ -84,9 +153,6 @@ def _port_free(port: int) -> bool:
 
 
 def pick_free_port_base(start_port: int, count: int = 2, metrics_offset: int = 1000) -> int:
-    """Find a starting RPC port p where p..p+count-1 and their +metrics_offset
-    metrics ports are all free on 127.0.0.1.
-    """
     for candidate in range(start_port, 60000, max(count, 2)):
         ports = [candidate + i for i in range(count)] + [
             candidate + metrics_offset + i for i in range(count)
@@ -96,20 +162,21 @@ def pick_free_port_base(start_port: int, count: int = 2, metrics_offset: int = 1
     raise RuntimeError(f"Could not find {count} free port pairs starting at {start_port}")
 
 
-def wait_for_low_load(max_load: float, max_wait_sec: int) -> None:
+def wait_for_low_load(max_load: float, max_wait_sec: int) -> bool:
+    """Return True if host 1m load settled below max_load, False if timed out."""
     if max_load <= 0 or not hasattr(os, "getloadavg"):
-        return
+        return True
     deadline = time.monotonic() + max_wait_sec
     while True:
         load1 = os.getloadavg()[0]
         if load1 <= max_load:
-            return
+            return True
         if time.monotonic() >= deadline:
             print(
                 f"[daily] warning: host 1m load is still {load1:.1f} (> {max_load}), proceeding anyway",
                 flush=True,
             )
-            return
+            return False
         print(
             f"[daily] host 1m load={load1:.1f} > {max_load}; waiting 30s for quieter host...",
             flush=True,
@@ -163,6 +230,43 @@ def host_summary(cfg: dict[str, Any] | None = None) -> str:
     return f"{label} ({cpus} vCPU {cpu_model}, {mem_gib:.0f} GiB RAM)"
 
 
+def atomic_write_text(path: Path, content: str) -> None:
+    """Atomically replace target file using same-directory temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def upsert_history_atomic(
+    history_path: Path, run_record: dict[str, Any]
+) -> list[dict[str, Any]]:
+    existing_all = load_history(history_path, max_points=10000)
+    replaced = False
+    for idx_h, prev in enumerate(existing_all):
+        if (
+            prev.get("date") == run_record["date"]
+            and prev.get("base_sha") == run_record["base_sha"]
+            and prev.get("head_sha") == run_record["head_sha"]
+        ):
+            existing_all[idx_h] = run_record
+            replaced = True
+            break
+    if not replaced:
+        existing_all.append(run_record)
+    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in existing_all) + "\n"
+    atomic_write_text(history_path, payload)
+    return existing_all[-365:]
+
+
 def ensure_sampler_built(repo_root: Path) -> Path | None:
     src = repo_root / "profiler" / "stack_sampler.cpp"
     so = repo_root / "profiler" / "libstack_sampler.so"
@@ -184,9 +288,11 @@ def ensure_sampler_built(repo_root: Path) -> Path | None:
             str(so),
             "-ldl",
         ],
+        env=sanitized_subprocess_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        timeout=60,
         check=False,
     )
     if proc.returncode != 0:
@@ -195,24 +301,418 @@ def ensure_sampler_built(repo_root: Path) -> Path | None:
     return so
 
 
-def _maybe_numa_wrapper(
-    binary: Path, numa_node: int | None, wrapper_dir: Path, label: str
-) -> Path:
-    """Wrap a binary in `exec numactl --cpunodebind=N --membind=N` when numactl
-    is available, so upstream master_trace_runner.py can run NUMA-pinned without
-    patching upstream scripts.
+def _read_git_blob_bytes(repo_root: Path, rev: str, rel_path: str) -> bytes | None:
+    """Read committed blob `rev:rel_path` fail-closed.
+    Returns None ONLY when `git ls-tree` proves `rel_path` does not exist in `rev`.
+    Raises RuntimeError on any git failure (e.g., exit code 128).
     """
+    ls_proc = subprocess.run(
+        ["git", "ls-tree", "--name-only", rev, "--", rel_path],
+        cwd=str(repo_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if ls_proc.returncode != 0:
+        raise RuntimeError(
+            f"git ls-tree {rev} -- {rel_path} failed ({ls_proc.returncode}): {ls_proc.stderr.strip()}"
+        )
+    if not ls_proc.stdout.strip():
+        return None
+    show_proc = subprocess.run(
+        ["git", "show", f"{rev}:{rel_path}"],
+        cwd=str(repo_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if show_proc.returncode != 0:
+        raise RuntimeError(
+            f"git show {rev}:{rel_path} failed ({show_proc.returncode}): "
+            f"{show_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    return show_proc.stdout
+
+
+def _make_exec_wrapper(
+    binary: Path,
+    numa_node: int | None,
+    wrapper_dir: Path,
+    label: str,
+    pid_file: Path | None = None,
+    lock_file: Path | None = None,
+) -> Path:
     numactl = shutil.which("numactl")
-    if not numactl or numa_node is None:
+    use_numa = bool(numactl and numa_node is not None)
+    if not use_numa and pid_file is None:
         return binary
+    node = 0
+    if use_numa:
+        assert numa_node is not None
+        node = int(numa_node)
+        if node < 0:
+            raise ValueError(f"NUMA node must be non-negative, got {node}")
     wrapper_dir.mkdir(parents=True, exist_ok=True)
-    wrapper = wrapper_dir / f"{label}-numa{numa_node}.sh"
+    suffix = f"-numa{node}" if use_numa else ""
+    wrapper = wrapper_dir / f"{label}{suffix}.sh"
+
+    if pid_file is not None:
+        assert lock_file is not None
+        # Mutual-exclusion handshake in Python holding LOCK_EX through os.execv (O_CLOEXEC):
+        # 1) Open pre-created lock_file with O_CLOEXEC (non-inheritable) and acquire LOCK_EX.
+        # 2) Verify lock_file byte 0 == '1' (cleanup revokes via ftruncate(0) + in-place '0'
+        #    while holding LOCK_EX — works even on ENOSPC or read-only parent directory!).
+        #    If byte 0 != '1' or lock_file cannot be read, abort exit 125 (fail-closed).
+        # 3) Write + fsync os.getpid() into pid_file; abort on any error before exec.
+        # 4) Call os.execv INSIDE the locked scope so LOCK_EX stays held until the kernel
+        #    atomically closes the CLOEXEC fd on successful exec into target binary.
+        target_exe = numactl if use_numa else str(binary)
+        assert target_exe is not None
+        prefix_args = (
+            [f"--cpunodebind={node}", f"--membind={node}", str(binary)] if use_numa else []
+        )
+        wrapper_py = wrapper_dir / f"{label}{suffix}.py"
+        wrapper_py.write_text(
+            "import fcntl, os, sys\n"
+            "from pathlib import Path\n"
+            f"lock_path = Path({str(lock_file)!r})\n"
+            f"pid_path = Path({str(pid_file)!r})\n"
+            "st = ''\n"
+            "try:\n"
+            "    raw = Path('/proc/self/stat').read_text(encoding='utf-8', errors='replace')\n"
+            "    rp = raw.rfind(')')\n"
+            "    if rp >= 0:\n"
+            "        flds = raw[rp + 1:].split()\n"
+            "        if len(flds) > 19:\n"
+            "            st = flds[19]\n"
+            "except OSError:\n"
+            "    pass\n"
+            "with open(lock_path, 'r+', encoding='utf-8') as lf:\n"
+            "    os.set_inheritable(lf.fileno(), False)\n"
+            "    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+            "    lf.seek(0)\n"
+            "    if lf.read(1) != '1':\n"
+            "        sys.exit(125)\n"
+            "    with open(pid_path, 'a', encoding='utf-8') as pf:\n"
+            "        pf.write(f'{os.getpid()} {st}\\n' if st else f'{os.getpid()}\\n')\n"
+            "        pf.flush()\n"
+            "        os.fsync(pf.fileno())\n"
+            f"    os.execv({target_exe!r}, [{target_exe!r}, *{prefix_args!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        # Short /bin/sh trampoline avoids OS shebang path-length limits while preserving PID via exec.
+        wrapper.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(wrapper_py))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        return wrapper
+
+    assert numactl is not None
     wrapper.write_text(
-        f'#!/usr/bin/env bash\nexec "{numactl}" --cpunodebind={numa_node} --membind={numa_node} "{binary}" "$@"\n',
+        f"#!/bin/sh\nexec {shlex.quote(numactl)} --cpunodebind={node} --membind={node} "
+        f"{shlex.quote(str(binary))} \"$@\"\n",
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
     return wrapper
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _proc_state_and_starttime(pid: int) -> tuple[str, str | None]:
+    """Return (state, starttime) in a single /proc/<pid>/stat read where state is
+    'alive', 'zombie', or 'gone'. `starttime` (field 22) is kernel-immutable across
+    execve (including numactl second-exec) and eliminates transient empty-cmdline races.
+    """
+    if Path("/proc").is_dir():
+        stat_path = Path(f"/proc/{pid}/stat")
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, ProcessLookupError):
+            return "gone", None
+        except OSError:
+            return ("alive" if _pid_alive(pid) else "gone"), None
+        rparen = raw.rfind(")")
+        if rparen >= 0:
+            fields = raw[rparen + 1 :].split()
+            st = fields[19] if len(fields) > 19 else None
+            if fields and fields[0] == "Z":
+                return "zombie", st
+            return "alive", st
+        return "alive", None
+    return ("alive" if _pid_alive(pid) else "gone"), None
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    """Return True if ANY process in process group `pgid` is still alive."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _pid_matches_expected(pid: int, expected_names: set[str]) -> bool:
+    """Guard against PID reuse before signalling tracked master process groups.
+    Includes exact per-run wrapper paths so pre-exec wrapper shells/scripts match too.
+    """
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.exists():
+        try:
+            raw = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+        except OSError:
+            return False
+        if not raw.strip():
+            return False
+        return any(name in raw for name in expected_names)
+    # Non-Linux fallback (e.g., macOS unit tests): master is spawned in its own session (PGID == PID).
+    try:
+        return os.getpgid(pid) == pid
+    except OSError:
+        return False
+
+
+def _signal_pgrp_or_pid(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _defer_termination_signals() -> Iterator[list[int]]:
+    """Atomically swap SIGINT/SIGTERM handlers under pthread_sigmask so signals
+    cannot slip through during installation or teardown. Any signal arriving
+    during cleanup is recorded in `received` (escalating grace waits to SIGKILL)
+    and delivered after cleanup finishes.
+    """
+    received: list[int] = []
+    if threading.current_thread() is not threading.main_thread():
+        yield received
+        return
+    sigs = {signal.SIGINT, signal.SIGTERM}
+    has_mask = hasattr(signal, "pthread_sigmask")
+    if has_mask:
+        signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+
+    def _record(signum: int, _frame: Any) -> None:
+        received.append(signum)
+
+    try:
+        signal.signal(signal.SIGINT, _record)
+        signal.signal(signal.SIGTERM, _record)
+    finally:
+        if has_mask:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
+
+    try:
+        yield received
+    finally:
+        if has_mask:
+            signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+        try:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        finally:
+            if has_mask:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[Any],
+    grace_sec: float,
+    deferred_signals: list[int] | None = None,
+    escalate_after_count: int = 0,
+) -> None:
+    """Terminate the ENTIRE runner process group cleanly (checking both leader
+    and `_pgrp_alive`), escalating to SIGKILL if any member survives the grace
+    window or if an additional signal arrives mid-cleanup.
+    """
+    if proc.poll() is not None and not _pgrp_alive(proc.pid):
+        return
+    _signal_pgrp_or_pid(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    while (proc.poll() is None or _pgrp_alive(proc.pid)) and time.monotonic() < deadline:
+        if deferred_signals is not None and len(deferred_signals) > escalate_after_count:
+            break
+        remaining = min(0.15, max(0.02, deadline - time.monotonic()))
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=remaining)
+            else:
+                time.sleep(remaining)
+        except subprocess.TimeoutExpired:
+            continue
+        except BaseException:
+            break
+
+    if proc.poll() is None or _pgrp_alive(proc.pid):
+        _signal_pgrp_or_pid(proc.pid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 10.0
+        while (proc.poll() is None or _pgrp_alive(proc.pid)) and time.monotonic() < kill_deadline:
+            try:
+                if proc.poll() is None:
+                    proc.wait(timeout=0.1)
+                else:
+                    time.sleep(0.05)
+            except subprocess.TimeoutExpired:
+                continue
+            except BaseException:
+                _signal_pgrp_or_pid(proc.pid, signal.SIGKILL)
+                continue
+
+
+def _read_pid_file(pid_file: Path) -> list[tuple[int, str | None]]:
+    if not pid_file.is_file():
+        return []
+    entries: list[tuple[int, str | None]] = []
+    seen: set[tuple[int, str | None]] = set()
+    for line in pid_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        starttime = parts[1] if len(parts) >= 2 else None
+        key = (pid, starttime)
+        if pid > 1 and key not in seen:
+            seen.add(key)
+            entries.append(key)
+    return entries
+
+
+def _entry_matches_for_signal(
+    pid: int, expected_starttime: str | None, expected_names: set[str]
+) -> bool:
+    """Verify process-group identity safely before sending SIGTERM or SIGKILL.
+    Rejects mismatched Linux `starttime` for BOTH `alive` and `zombie` leaders so
+    a recycled PID (even if currently zombie) is never signaled.
+    """
+    state, cur_starttime = _proc_state_and_starttime(pid)
+    if state in ("alive", "zombie"):
+        if expected_starttime is not None and cur_starttime is not None:
+            if cur_starttime != expected_starttime:
+                return False
+            return True if state == "alive" else _pgrp_alive(pid)
+        if state == "alive":
+            if _pid_matches_expected(pid, expected_names):
+                return True
+            state, cur_starttime = _proc_state_and_starttime(pid)
+            if state == "zombie":
+                if (
+                    expected_starttime is not None
+                    and cur_starttime is not None
+                    and cur_starttime != expected_starttime
+                ):
+                    return False
+                return _pgrp_alive(pid)
+            if state == "gone":
+                return _pgrp_alive(pid)
+            return False
+        return _pgrp_alive(pid)
+    return _pgrp_alive(pid)
+
+
+def _reap_tracked_masters(
+    pid_file: Path,
+    lock_file: Path,
+    expected_names: set[str],
+    grace_sec: float = 5.0,
+    deferred_signals: list[int] | None = None,
+    escalate_after_count: int = 0,
+) -> None:
+    """Acquire the mutual-exclusion lock on `lock_file`, revoke launch permission
+    in-place via ftruncate(0) (works even under ENOSPC or read-only parent dir)
+    so no late-starting wrapper can ever `exec` a master after cleanup starts,
+    and reap every registered master process group using immutable kernel
+    `starttime` identity (re-checked before both SIGTERM and SIGKILL).
+    """
+    registered_entries: list[tuple[int, str | None]] = []
+    try:
+        with open(lock_file, "r+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                lf.seek(0)
+                lf.truncate(0)
+                lf.flush()
+                os.fsync(lf.fileno())
+            except OSError:
+                # Fallback: unlink lock_file so wrapper open('r+') fails closed too.
+                try:
+                    lock_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            registered_entries = _read_pid_file(pid_file)
+    except OSError:
+        try:
+            lock_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        registered_entries = _read_pid_file(pid_file)
+
+    live: list[tuple[int, str | None]] = [
+        (pid, st)
+        for pid, st in registered_entries
+        if _entry_matches_for_signal(pid, st, expected_names)
+    ]
+
+    if not live:
+        return
+
+    for pgid, _ in live:
+        _signal_pgrp_or_pid(pgid, signal.SIGTERM)
+
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    while live and time.monotonic() < deadline:
+        if deferred_signals is not None and len(deferred_signals) > escalate_after_count:
+            break
+        live = [
+            (pgid, st)
+            for pgid, st in live
+            if _pgrp_alive(pgid) and _entry_matches_for_signal(pgid, st, expected_names)
+        ]
+        if not live:
+            return
+        try:
+            time.sleep(0.05)
+        except BaseException:
+            break
+
+    # Re-verify identity before escalating to SIGKILL to protect against PID reuse during grace wait.
+    live = [
+        (pgid, st)
+        for pgid, st in live
+        if _pgrp_alive(pgid) and _entry_matches_for_signal(pgid, st, expected_names)
+    ]
+    for pgid, _ in live:
+        _signal_pgrp_or_pid(pgid, signal.SIGKILL)
+    kill_deadline = time.monotonic() + 3.0
+    while (
+        any(_pgrp_alive(pgid) and _entry_matches_for_signal(pgid, st, expected_names) for pgid, st in live)
+        and time.monotonic() < kill_deadline
+    ):
+        time.sleep(0.05)
 
 
 def run_ab_profile(
@@ -223,21 +723,54 @@ def run_ab_profile(
     out_dir: Path,
     base_port: int,
     runs_override: int | None = None,
+    runner_timeout: int = 7200,
 ) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Run upstream master_trace_runner.py for one profile and return
-    (verdict, baseline_json, current_json, gate_json).
+    """Run upstream master_trace_runner.py for one profile and strictly validate
+    verdict enum and exit-code parity. Holds continuous signal protection across
+    launch, wait, and unified finally cleanup so neither timeout nor interrupt
+    at any instruction can leak runner or independent-session master processes.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     gate_path = out_dir / "gate.json"
     gate_path.unlink(missing_ok=True)
+    master_pid_file = out_dir / "tracked_masters.pids"
+    master_lock_file = out_dir / "tracked_masters.lock"
+    master_pid_file.unlink(missing_ok=True)
+    # Pre-create lock_file with byte '1' (launch allowed). Cleanup revokes in-place
+    # via ftruncate(0) while holding LOCK_EX (needs no disk block or dir write perms).
+    master_lock_file.write_text("1", encoding="utf-8")
     runs = runs_override if runs_override is not None else int(bench_cfg["runs"])
 
     wrap_dir = out_dir / "numa-wrappers"
     m_numa = bench_cfg.get("master_numa_node")
     b_numa = bench_cfg.get("bench_numa_node")
-    base_master = _maybe_numa_wrapper(base_art.master_bin, m_numa, wrap_dir, "base-master")
-    cur_master = _maybe_numa_wrapper(head_art.master_bin, m_numa, wrap_dir, "cur-master")
-    bench_exe = _maybe_numa_wrapper(head_art.bench_bin, b_numa, wrap_dir, "bench")
+    assert head_art.bench_bin is not None
+    base_master = _make_exec_wrapper(
+        base_art.master_bin,
+        m_numa,
+        wrap_dir,
+        "base-master",
+        pid_file=master_pid_file,
+        lock_file=master_lock_file,
+    )
+    cur_master = _make_exec_wrapper(
+        head_art.master_bin,
+        m_numa,
+        wrap_dir,
+        "cur-master",
+        pid_file=master_pid_file,
+        lock_file=master_lock_file,
+    )
+    bench_exe = _make_exec_wrapper(head_art.bench_bin, b_numa, wrap_dir, "bench")
+    expected_master_names = {
+        base_art.master_bin.name,
+        head_art.master_bin.name,
+        str(base_master),
+        str(cur_master),
+        str(base_master.with_suffix(".py")),
+        str(cur_master.with_suffix(".py")),
+        "numactl",
+    }
 
     cmd = [
         sys.executable,
@@ -261,13 +794,61 @@ def run_ab_profile(
         f"--runs={runs}",
         f"--base-port={base_port}",
         f"--current-port={base_port + 1}",
+        "--stop-timeout=15",
         "--allow-eviction" if profile_cfg["allow_eviction"] else "--no-allow-eviction",
     ]
     print(
         f"[bench] A/B {profile_cfg['name']} (amplify={profile_cfg['amplify']}, runs={runs}, ports={base_port}/{base_port+1})",
         flush=True,
     )
-    proc = subprocess.run(cmd, check=False)
+
+    # Single unbroken signal-deferral scope covering Popen(), wait loop, and finally cleanup.
+    proc: subprocess.Popen[Any] | None = None
+    timed_out = False
+    with _defer_termination_signals() as deferred:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                env=sanitized_subprocess_env(),
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + max(0.0, float(runner_timeout))
+            while not deferred:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    proc.wait(timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            sig_count_at_cleanup = len(deferred)
+            runner_grace = 45.0 if timed_out else (15.0 if sig_count_at_cleanup > 0 else 2.0)
+            master_grace = 5.0 if (timed_out or sig_count_at_cleanup > 0) else 2.0
+            if proc is not None:
+                _terminate_process_group(
+                    proc,
+                    grace_sec=runner_grace,
+                    deferred_signals=deferred,
+                    escalate_after_count=sig_count_at_cleanup,
+                )
+            _reap_tracked_masters(
+                master_pid_file,
+                master_lock_file,
+                expected_master_names,
+                grace_sec=master_grace,
+                deferred_signals=deferred,
+                escalate_after_count=sig_count_at_cleanup,
+            )
+
+    if signal.SIGTERM in deferred:
+        raise SystemExit(143)
+    if signal.SIGINT in deferred:
+        raise KeyboardInterrupt
+    if timed_out or proc is None:
+        return "invalid", {}, {}, {}
     baseline = (
         json.loads((out_dir / "baseline.json").read_text(encoding="utf-8"))
         if (out_dir / "baseline.json").is_file()
@@ -283,10 +864,15 @@ def run_ab_profile(
         if gate_path.is_file()
         else {}
     )
-    verdict = gate.get("verdict", "invalid")
-    if proc.returncode not in (0, 1, 3) or not gate:
-        verdict = "invalid"
-    return verdict, baseline, current, gate
+    raw_verdict = gate.get("verdict")
+    if (
+        raw_verdict not in VALID_VERDICTS
+        or VERDICT_EXIT_MAP.get(raw_verdict) != proc.returncode
+        or not baseline
+        or not current
+    ):
+        return "invalid", baseline, current, gate
+    return str(raw_verdict), baseline, current, gate
 
 
 def bisect_regression(
@@ -296,76 +882,176 @@ def bisect_regression(
     profile_cfg: dict[str, Any],
     bench_cfg: dict[str, Any],
     store_commits: list[dict[str, Any]],
+    target_metrics: list[str],
     work_dir: Path,
     base_port: int,
-) -> dict[str, Any] | None:
-    """Binary-search store_commits (newest-first) to pinpoint the culprit commit."""
-    if len(store_commits) <= 1:
-        if len(store_commits) == 1:
-            c = store_commits[0]
-            return {
-                "culprit_sha": c["sha"],
-                "culprit_short": c["short_sha"],
-                "culprit_subject": c["subject"],
-                "steps": 0,
-            }
-        return None
+) -> dict[str, Any]:
+    """Conservative, evidence-gated binary search across store_commits (newest-first).
+
+    Invariants:
+    - Only explicit `pass` or `regression` matching `target_metrics` may shrink [lo, hi].
+    - `invalid` or `inconclusive` halts bisect and returns status='unresolved' with suspect_range.
+    - Step budget exhaustion with lo < hi returns status='unresolved' (NEVER guesses a culprit).
+    - Final candidate requires explicit boundary verification (candidate regresses, and
+      preceding boundary passes if distinct from base_art).
+    """
+    if not store_commits:
+        return {
+            "status": "unresolved",
+            "reason": "no store/common commits in range",
+            "suspect_range": f"{base_art.short_sha}..{head_art.short_sha}",
+            "steps": 0,
+            "evidence": [],
+        }
 
     # Order oldest -> newest
     ordered = list(reversed(store_commits))
     lo, hi = 0, len(ordered) - 1
     max_steps = int(bench_cfg.get("max_bisect_steps", 5))
+    formal_runs = int(bench_cfg["runs"])
     steps = 0
+    evidence: list[dict[str, Any]] = []
+    tested_cache: dict[str, tuple[str, list[str]]] = {}
+
+    def _eval_commit(sha: str, label: str) -> tuple[str, list[str]]:
+        nonlocal steps
+        if sha == base_art.sha:
+            return "pass", []
+        if sha in tested_cache:
+            return tested_cache[sha]
+        steps += 1
+        short = sha[:8]
+        print(f"[bisect] step {steps}: testing {short} ({label[:60]})", flush=True)
+        mid_art = builder.ensure_built(sha, require_bench=False)
+        port = pick_free_port_base(base_port + steps * 4, count=2, metrics_offset=1000)
+        verdict, _, _, gate = run_ab_profile(
+            base_art=base_art,
+            head_art=BuildArtifact(
+                sha=mid_art.sha,
+                short_sha=mid_art.short_sha,
+                fingerprint=mid_art.fingerprint,
+                master_bin=mid_art.master_bin,
+                bench_bin=head_art.bench_bin,
+                runner_script=head_art.runner_script,
+                gate_script=head_art.gate_script,
+                profile_dir=head_art.profile_dir,
+                jemalloc_linked=mid_art.jemalloc_linked,
+                build_type=mid_art.build_type,
+                cxx_flags=mid_art.cxx_flags,
+                build_seconds=mid_art.build_seconds,
+                from_cache=mid_art.from_cache,
+            ),
+            profile_cfg=profile_cfg,
+            bench_cfg=bench_cfg,
+            out_dir=work_dir / f"step-{steps}-{short}",
+            base_port=port,
+            runs_override=formal_runs,
+        )
+        metrics = extract_regressed_metrics(gate)
+        tested_cache[sha] = (verdict, metrics)
+        evidence.append({"step": steps, "sha": short, "verdict": verdict, "metrics": metrics})
+        return verdict, metrics
+
+    def _matches_target(verdict: str, metrics: list[str]) -> bool:
+        if verdict != "regression":
+            return False
+        if not target_metrics:
+            return True
+        return bool(set(target_metrics) & set(metrics))
+
     while lo < hi and steps < max_steps:
         mid = (lo + hi) // 2
         cand = ordered[mid]
-        steps += 1
-        print(
-            f"[bisect] step {steps}: testing {cand['short_sha']} ({cand['subject'][:60]})",
-            flush=True,
-        )
         try:
-            mid_art = builder.ensure_built(cand["sha"], require_bench=False)
-            verdict, _, _, _ = run_ab_profile(
-                base_art=base_art,
-                head_art=BuildArtifact(
-                    sha=mid_art.sha,
-                    short_sha=mid_art.short_sha,
-                    master_bin=mid_art.master_bin,
-                    bench_bin=head_art.bench_bin,
-                    runner_script=head_art.runner_script,
-                    gate_script=head_art.gate_script,
-                    profile_dir=head_art.profile_dir,
-                    jemalloc_linked=mid_art.jemalloc_linked,
-                    build_seconds=mid_art.build_seconds,
-                    from_cache=mid_art.from_cache,
-                ),
-                profile_cfg=profile_cfg,
-                bench_cfg=bench_cfg,
-                out_dir=work_dir / f"bisect-{steps}-{cand['short_sha']}",
-                base_port=base_port + 20 + steps * 2,
-                runs_override=3,
-            )
+            verdict, metrics = _eval_commit(cand["sha"], cand["subject"])
         except Exception as exc:
-            print(f"[bisect] step {steps} failed ({exc}); aborting bisect", flush=True)
-            return None
-        if verdict == "regression":
+            return {
+                "status": "unresolved",
+                "reason": f"bisect step failed: {exc}",
+                "suspect_range": f"{ordered[lo]['short_sha']}..{ordered[hi]['short_sha']}",
+                "steps": steps,
+                "evidence": evidence,
+            }
+        if _matches_target(verdict, metrics):
             hi = mid
-        else:
+        elif verdict == "pass":
             lo = mid + 1
+        else:
+            return {
+                "status": "unresolved",
+                "reason": f"non-decisive verdict ({verdict}) at {cand['short_sha']}",
+                "suspect_range": f"{ordered[lo]['short_sha']}..{ordered[hi]['short_sha']}",
+                "steps": steps,
+                "evidence": evidence,
+            }
 
-    culprit = ordered[lo]
+    if lo < hi:
+        return {
+            "status": "unresolved",
+            "reason": f"step budget ({max_steps}) reached before converging",
+            "suspect_range": f"{ordered[lo]['short_sha']}..{ordered[hi]['short_sha']}",
+            "steps": steps,
+            "evidence": evidence,
+        }
+
+    # Verify boundary on the single remaining candidate before declaring culprit.
+    cand = ordered[lo]
+    try:
+        c_verdict, c_metrics = _eval_commit(cand["sha"], f"verify candidate: {cand['subject']}")
+    except Exception as exc:
+        return {
+            "status": "unresolved",
+            "reason": f"candidate verification failed: {exc}",
+            "suspect_range": cand["short_sha"],
+            "steps": steps,
+            "evidence": evidence,
+        }
+    if not _matches_target(c_verdict, c_metrics):
+        return {
+            "status": "unresolved",
+            "reason": f"candidate {cand['short_sha']} did not reproduce target regression ({c_verdict})",
+            "suspect_range": f"{base_art.short_sha}..{head_art.short_sha}",
+            "steps": steps,
+            "evidence": evidence,
+        }
+
+    # Verify immediate parent passes if parent != base_art.
+    parent_sha = builder.resolve_rev(f"{cand['sha']}~1")
+    if parent_sha != base_art.sha:
+        try:
+            p_verdict, _ = _eval_commit(parent_sha, f"verify parent of {cand['short_sha']}")
+        except Exception as exc:
+            return {
+                "status": "unresolved",
+                "reason": f"parent verification failed: {exc}",
+                "suspect_range": f"{parent_sha[:8]}..{cand['short_sha']}",
+                "steps": steps,
+                "evidence": evidence,
+            }
+        if p_verdict != "pass":
+            return {
+                "status": "unresolved",
+                "reason": f"parent {parent_sha[:8]} did not pass ({p_verdict}); regression predates {cand['short_sha']}",
+                "suspect_range": f"{base_art.short_sha}..{cand['short_sha']}",
+                "steps": steps,
+                "evidence": evidence,
+            }
+
     return {
-        "culprit_sha": culprit["sha"],
-        "culprit_short": culprit["short_sha"],
-        "culprit_subject": culprit["subject"],
+        "status": "confirmed",
+        "culprit_sha": cand["sha"],
+        "culprit_short": cand["short_sha"],
+        "culprit_subject": cand["subject"],
         "steps": steps,
+        "evidence": evidence,
     }
 
 
 def _extract_profile_summary(
     profile_cfg: dict[str, Any],
     verdict: str,
+    confirmed_regression: bool,
+    regressed_metrics: list[str],
     base: dict[str, Any],
     cur: dict[str, Any],
     gate: dict[str, Any],
@@ -392,16 +1078,35 @@ def _extract_profile_summary(
     b_ev_pct = int(base.get("read_evicted", 0)) / b_ra * 100.0
     c_ev_pct = int(cur.get("read_evicted", 0)) / c_ra * 100.0
 
-    b_bpk = float(base_tel.get("bytes_per_key", 0.0))
-    c_bpk = float(cur_tel.get("bytes_per_key", 0.0))
-    b_ev_max = float(base_tel.get("evict_pass_max_ms", 0.0))
-    c_ev_max = float(cur_tel.get("evict_pass_max_ms", 0.0))
+    b_bpk = base_tel.get("bytes_per_key")
+    c_bpk = cur_tel.get("bytes_per_key")
+    b_ev_max = base_tel.get("evict_pass_max_ms")
+    c_ev_max = cur_tel.get("evict_pass_max_ms")
+
+    gate_summary = {
+        "verdict": gate.get("verdict"),
+        "rps_verdict": gate.get("rps_verdict"),
+        "rps_spread_pct": gate.get("rps_spread_pct"),
+        "read_evicted_verdict": gate.get("read_evicted_verdict"),
+        "op_metrics": gate.get("op_metrics", {}),
+        "thresholds": {
+            "max_rps_drop_pct": gate.get("max_rps_drop_pct"),
+            "max_p50_increase_pct": gate.get("max_p50_increase_pct"),
+            "max_p99_increase_pct": gate.get("max_p99_increase_pct"),
+            "max_read_evicted_pct": gate.get("max_read_evicted_pct"),
+        },
+        "runs_ops_base": base.get("runs_ops_per_second", []),
+        "runs_ops_cur": cur.get("runs_ops_per_second", []),
+    }
 
     return {
         "name": profile_cfg["name"],
         "amplify": int(profile_cfg["amplify"]),
         "allow_eviction": bool(profile_cfg["allow_eviction"]),
         "verdict": verdict,
+        "confirmed_regression": confirmed_regression,
+        "regressed_metrics": regressed_metrics,
+        "rps_spread_pct": gate.get("rps_spread_pct"),
         "base_ops_per_sec": round(b_ops, 2),
         "cur_ops_per_sec": round(c_ops, 2),
         "ops_delta_pct": pct_delta(b_ops, c_ops),
@@ -427,24 +1132,24 @@ def _extract_profile_summary(
         "cur_exist_p99_ms": c_ex99,
         "exist_p99_delta_pct": pct_delta(b_ex99, c_ex99),
         "read_evicted_delta_pp": round(c_ev_pct - b_ev_pct, 3),
-        "base_peak_rss_gib": float(base_tel.get("peak_rss_gib", 0.0)),
-        "cur_peak_rss_gib": float(cur_tel.get("peak_rss_gib", 0.0)),
+        "base_peak_rss_gib": base_tel.get("peak_rss_gib"),
+        "cur_peak_rss_gib": cur_tel.get("peak_rss_gib"),
         "base_bytes_per_key": b_bpk,
         "cur_bytes_per_key": c_bpk,
         "bpk_delta_pct": pct_delta(b_bpk, c_bpk),
-        "base_peak_util_pct": float(base_tel.get("peak_util_pct", 0.0)),
-        "cur_peak_util_pct": float(cur_tel.get("peak_util_pct", 0.0)),
+        "base_peak_util_pct": base_tel.get("peak_util_pct"),
+        "cur_peak_util_pct": cur_tel.get("peak_util_pct"),
         "base_evict_passes": int(base_tel.get("evict_passes", 0)),
         "cur_evict_passes": int(cur_tel.get("evict_passes", 0)),
         "base_evict_pass_max_ms": b_ev_max,
         "cur_evict_pass_max_ms": c_ev_max,
         "evict_max_delta_pct": pct_delta(b_ev_max, c_ev_max),
-        "cur_scan_ratio_avg": float(cur_tel.get("scan_ratio_avg", 0.0)),
-        "cur_scan_ratio_max": float(cur_tel.get("scan_ratio_max", 0.0)),
-        "cur_moved_pct_avg": float(cur_tel.get("moved_pct_avg", 0.0)),
-        "cur_alloc_fail": int(cur_tel.get("alloc_fail", 0)),
-        "cur_partial_alloc": int(cur_tel.get("partial_alloc", 0)),
-        "gate_summary": gate.get("checks", []),
+        "cur_scan_ratio_avg": cur_tel.get("scan_ratio_avg"),
+        "cur_scan_ratio_max": cur_tel.get("scan_ratio_max"),
+        "cur_moved_pct_avg": cur_tel.get("moved_pct_avg"),
+        "cur_alloc_fail": cur_tel.get("alloc_fail"),
+        "cur_partial_alloc": cur_tel.get("partial_alloc"),
+        "gate_summary": gate_summary,
     }
 
 
@@ -453,10 +1158,10 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "config" / "bench.yaml")
     parser.add_argument("--base", default=None, help="Explicit base commit SHA/ref")
     parser.add_argument("--head", default=None, help="Explicit head commit SHA/ref")
-    parser.add_argument("--dry-run", action="store_true", help="Do not push or post GitHub issues")
-    parser.add_argument("--no-issue", action="store_true", help="Push tracker artifacts, skip upstream issue")
+    parser.add_argument("--dry-run", action="store_true", help="Isolated preview run; never mutates formal history or publishes")
+    parser.add_argument("--no-issue", action="store_true", help="Publish tracker artifacts, skip upstream issue")
     parser.add_argument("--target-issue-repo", default=None, help="Override repo for GitHub Issue publishing")
-    parser.add_argument("--smoke", action="store_true", help="Run only first profile with runs=1 for quick verification")
+    parser.add_argument("--smoke", action="store_true", help="Isolated 1-profile smoke check; never mutates formal history or publishes")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -468,44 +1173,63 @@ def main() -> int:
     try:
         fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print(f"[daily] another run is already holding {lock_file}; exiting.", file=sys.stderr)
-        return 0
+        print(f"[daily] ERROR: another run is already holding {lock_file}; exiting.", file=sys.stderr)
+        return 2
 
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    is_formal = not args.dry_run and not args.smoke
+    tz = ZoneInfo(str(cfg.get("timezone", "Asia/Shanghai")))
     t_start = time.monotonic()
-    now = datetime.now()
+    now = datetime.now(tz)
     date_str = now.strftime("%Y-%m-%d")
     month_str = now.strftime("%Y-%m")
     ts_compact = now.strftime("%Y%m%d-%H%M%S")
-
-    wait_for_low_load(
-        float(cfg["run_policy"].get("max_host_load_1m", 60.0)),
-        int(cfg["run_policy"].get("max_load_wait_sec", 900)),
-    )
 
     builder = BuildManager(cfg)
     builder.sync_upstream()
 
     history_path = REPO_ROOT / "history" / "history.jsonl"
+    committed_history_bytes = (
+        _read_git_blob_bytes(REPO_ROOT, "HEAD", "history/history.jsonl") if is_formal else None
+    )
+    if is_formal and committed_history_bytes is not None:
+        if not history_path.is_file() or history_path.read_bytes() != committed_history_bytes:
+            raise RuntimeError(
+                "Local history/history.jsonl does not match git HEAD:history/history.jsonl; "
+                "restore or reconcile the tracker checkout before running a formal publish."
+            )
     history_rows = load_history(history_path, max_points=365)
 
     head_sha = builder.resolve_rev(args.head) if args.head else builder.resolve_head()
     if args.base:
         base_sha = builder.resolve_rev(args.base)
     elif history_rows:
-        base_sha = builder.resolve_rev(history_rows[-1]["head_sha"])
+        prev_head = history_rows[-1]["head_sha"]
+        if builder.is_ancestor(prev_head, head_sha):
+            base_sha = prev_head
+        else:
+            print(
+                f"[daily] warning: previous baseline {prev_head[:8]} is not an ancestor of {head_sha[:8]}; re-anchoring 24h back",
+                flush=True,
+            )
+            base_sha = builder.resolve_commit_hours_ago(24)
     else:
         base_sha = builder.resolve_commit_hours_ago(24)
         if base_sha == head_sha:
-            # First ever run: pick parent commit so initial report demonstrates real A/B delta.
             base_sha = builder.resolve_rev(f"{head_sha}~1")
 
     base_short = base_sha[:8]
     head_short = head_sha[:8]
-    run_id = f"{'smoke' if args.smoke else cfg['schedule_mode']}-{ts_compact}-{base_short}_vs_{head_short}"
+    run_kind = "smoke" if args.smoke else ("dryrun" if args.dry_run else cfg["schedule_mode"])
+    run_id = f"{run_kind}-{ts_compact}-{base_short}_vs_{head_short}"
     run_work_dir = work_dir / "runs" / run_id
     run_work_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[daily] run_id={run_id} base={base_short} head={head_short}", flush=True)
+    print(f"[daily] run_id={run_id} formal={is_formal} base={base_short} head={head_short}", flush=True)
 
     all_commits = builder.list_commits(base_sha, head_sha)
     store_commits = builder.list_commits(
@@ -531,6 +1255,17 @@ def main() -> int:
         if base_sha == head_sha
         else builder.ensure_built(base_sha, require_bench=False)
     )
+    if base_art.jemalloc_linked != head_art.jemalloc_linked:
+        raise RuntimeError(
+            f"Allocator mismatch between base (jemalloc={base_art.jemalloc_linked}) "
+            f"and head (jemalloc={head_art.jemalloc_linked})"
+        )
+
+    # Check host load AFTER compiling (64-way build can transiently raise load).
+    wait_for_low_load(
+        float(cfg["run_policy"].get("max_host_load_1m", 60.0)),
+        int(cfg["run_policy"].get("max_load_wait_sec", 900)),
+    )
 
     bench_cfg = dict(cfg["benchmark"])
     profiles = list(bench_cfg["profiles"])
@@ -543,6 +1278,7 @@ def main() -> int:
 
     profile_summaries: dict[str, Any] = {}
     verdicts: list[str] = []
+    any_confirmed_regression = False
     bisect_result: dict[str, Any] | None = None
     base_port = int(bench_cfg["base_port"])
 
@@ -562,13 +1298,16 @@ def main() -> int:
                 f"A/B run for profile {pcfg['name']} returned INVALID; inspect {p_dir}"
             )
 
-        # Confirm regression with an independent retry before raising alert.
+        confirmed_reg = False
+        reg_metrics = extract_regressed_metrics(gate_json) if verdict == "regression" else []
+
         if (
             verdict == "regression"
             and bench_cfg.get("confirm_regression", True)
-            and not args.smoke
+            and is_formal
+            and base_sha != head_sha
         ):
-            print(f"[daily] {pcfg['name']} returned REGRESSION; running confirmation pass...", flush=True)
+            print(f"[daily] {pcfg['name']} returned REGRESSION ({reg_metrics}); running confirmation pass...", flush=True)
             confirm_port = pick_free_port_base(p_port + 2, count=2, metrics_offset=1000)
             verdict2, base_json2, cur_json2, gate_json2 = run_ab_profile(
                 base_art=base_art,
@@ -578,166 +1317,163 @@ def main() -> int:
                 out_dir=run_work_dir / "ab-confirm" / pcfg["name"],
                 base_port=confirm_port,
             )
-            verdict, base_json, cur_json, gate_json = verdict2, base_json2, cur_json2, gate_json2
-            if (
-                verdict == "regression"
-                and bench_cfg.get("auto_bisect", True)
-                and bisect_result is None
-                and len(store_commits) >= 1
-            ):
-                bisect_port = pick_free_port_base(base_port + 100, count=2, metrics_offset=1000)
-                bisect_result = bisect_regression(
-                    builder=builder,
-                    base_art=base_art,
-                    head_art=head_art,
-                    profile_cfg=pcfg,
-                    bench_cfg=bench_cfg,
-                    store_commits=store_commits,
-                    work_dir=run_work_dir / "bisect",
-                    base_port=bisect_port,
+            final_v, confirmed_reg, shared_metrics = resolve_confirmation(
+                verdict, gate_json, verdict2, gate_json2
+            )
+            if final_v == "invalid":
+                raise RuntimeError(
+                    f"Confirmation pass for {pcfg['name']} returned INVALID"
                 )
+            verdict = final_v
+            reg_metrics = shared_metrics
+            if confirmed_reg:
+                base_json, cur_json, gate_json = base_json2, cur_json2, gate_json2
+                any_confirmed_regression = True
+                if bench_cfg.get("auto_bisect", True) and bisect_result is None:
+                    bisect_result = bisect_regression(
+                        builder=builder,
+                        base_art=base_art,
+                        head_art=head_art,
+                        profile_cfg=pcfg,
+                        bench_cfg=bench_cfg,
+                        store_commits=store_commits,
+                        target_metrics=shared_metrics,
+                        work_dir=run_work_dir / "bisect",
+                        base_port=base_port + 100,
+                    )
 
-        # Isolated post-gate telemetry pass (RSS, /metrics, eviction logs; no SIGPROF except on perf_profile)
-        is_perf_profile = pcfg["name"] == bench_cfg.get("perf_profile", "fast25-toolagent")
-        obs_sampler = sampler_so if is_perf_profile else None
-        obs_amplify = (
-            int(bench_cfg["perf_amplify"])
-            if is_perf_profile and "perf_amplify" in bench_cfg and not args.smoke
-            else int(pcfg["amplify"])
-        )
-        print(
-            f"[telemetry] observed pass for {pcfg['name']} (sampler={'on' if obs_sampler else 'off'})",
-            flush=True,
-        )
+        # Clean post-gate telemetry pass WITHOUT LD_PRELOAD so RSS / B/key stay uncontaminated.
+        print(f"[telemetry] clean observed pass for {pcfg['name']}", flush=True)
         obs_base_dir = run_work_dir / "obs" / pcfg["name"] / "base"
         obs_cur_dir = run_work_dir / "obs" / pcfg["name"] / "current"
         obs_port = pick_free_port_base(base_port + 200 + idx * 4, count=2, metrics_offset=1000)
-        base_tel = run_observed_pass(
-            master_bin=base_art.master_bin,
-            bench_bin=head_art.bench_bin,
-            profile_dir=head_art.profile_dir,
-            profile_cfg=pcfg,
-            bench_cfg=bench_cfg,
-            out_dir=obs_base_dir,
-            rpc_port=obs_port,
-            metrics_port=obs_port + 1000,
-            sampler_so=obs_sampler,
-            amplify_override=obs_amplify,
-        )
-        cur_tel = run_observed_pass(
-            master_bin=head_art.master_bin,
-            bench_bin=head_art.bench_bin,
-            profile_dir=head_art.profile_dir,
-            profile_cfg=pcfg,
-            bench_cfg=bench_cfg,
-            out_dir=obs_cur_dir,
-            rpc_port=obs_port + 1,
-            metrics_port=obs_port + 1001,
-            sampler_so=obs_sampler,
-            amplify_override=obs_amplify,
-        )
+        try:
+            base_tel = run_observed_pass(
+                master_bin=base_art.master_bin,
+                bench_bin=head_art.bench_bin,
+                profile_dir=head_art.profile_dir,
+                profile_cfg=pcfg,
+                bench_cfg=bench_cfg,
+                out_dir=obs_base_dir,
+                rpc_port=obs_port,
+                metrics_port=obs_port + 1000,
+                sampler_so=None,
+            )
+            cur_tel = run_observed_pass(
+                master_bin=head_art.master_bin,
+                bench_bin=head_art.bench_bin,
+                profile_dir=head_art.profile_dir,
+                profile_cfg=pcfg,
+                bench_cfg=bench_cfg,
+                out_dir=obs_cur_dir,
+                rpc_port=obs_port + 1,
+                metrics_port=obs_port + 1001,
+                sampler_so=None,
+            )
+        except Exception as exc:
+            print(f"[telemetry] warning: observed pass failed for {pcfg['name']} ({exc}); marking telemetry N/A", flush=True)
+            base_tel, cur_tel = {}, {}
 
         verdicts.append(verdict)
         profile_summaries[pcfg["name"]] = _extract_profile_summary(
-            pcfg, verdict, base_json, cur_json, gate_json, base_tel, cur_tel
+            pcfg,
+            verdict,
+            confirmed_reg,
+            reg_metrics,
+            base_json,
+            cur_json,
+            gate_json,
+            base_tel,
+            cur_tel,
         )
 
-    # Symbolize SIGPROF stacks & build interactive Diff FlameGraph SVG
-    perf_profile = bench_cfg.get("perf_profile", profiles[0]["name"])
-    if perf_profile not in profile_summaries:
-        perf_profile = profiles[0]["name"]
+    # Separate 99Hz SIGPROF CPU profiling pass on perf_profile (never mixes sampler RSS into telemetry).
+    perf_profile_name = bench_cfg.get("perf_profile", profiles[0]["name"])
+    perf_pcfg = next((p for p in profiles if p["name"] == perf_profile_name), profiles[0])
+    perf_profile = perf_pcfg["name"]
     profiling_data: dict[str, Any] | None = None
     flamegraph_rel_docs: str | None = None
-    base_sampler_dir = run_work_dir / "obs" / perf_profile / "base" / "sampler"
-    cur_sampler_dir = run_work_dir / "obs" / perf_profile / "current" / "sampler"
-    if (base_sampler_dir / "samples.bin").is_file() and (cur_sampler_dir / "samples.bin").is_file():
-        print(f"[profiler] symbolizing {perf_profile} base & current stacks...", flush=True)
-        base_folded = symbolize_sampler_dir(base_sampler_dir)
-        cur_folded = symbolize_sampler_dir(cur_sampler_dir)
-        profiling_data = analyze_folded_pair(base_folded, cur_folded)
-        if profiling_data["cur_samples"] > 0:
-            svg_name = f"diff-flamegraph-{perf_profile}.svg"
-            docs_svg = REPO_ROOT / "docs" / date_str / svg_name
-            render_diff_flamegraph_svg(
-                base_folded=base_folded,
-                cur_folded=cur_folded,
-                title=f"Mooncake Master Diff FlameGraph ({perf_profile}: {base_short} -> {head_short})",
-                out_svg=docs_svg,
+    if sampler_so is not None and sampler_so.is_file():
+        print(f"[profiler] isolated 99Hz SIGPROF pass for {perf_profile}", flush=True)
+        prof_base_dir = run_work_dir / "prof" / perf_profile / "base"
+        prof_cur_dir = run_work_dir / "prof" / perf_profile / "current"
+        prof_port = pick_free_port_base(base_port + 400, count=2, metrics_offset=1000)
+        try:
+            run_observed_pass(
+                master_bin=base_art.master_bin,
+                bench_bin=head_art.bench_bin,
+                profile_dir=head_art.profile_dir,
+                profile_cfg=perf_pcfg,
+                bench_cfg=bench_cfg,
+                out_dir=prof_base_dir,
+                rpc_port=prof_port,
+                metrics_port=prof_port + 1000,
+                sampler_so=sampler_so,
             )
-            flamegraph_rel_docs = f"{date_str}/{svg_name}"
+            run_observed_pass(
+                master_bin=head_art.master_bin,
+                bench_bin=head_art.bench_bin,
+                profile_dir=head_art.profile_dir,
+                profile_cfg=perf_pcfg,
+                bench_cfg=bench_cfg,
+                out_dir=prof_cur_dir,
+                rpc_port=prof_port + 1,
+                metrics_port=prof_port + 1001,
+                sampler_so=sampler_so,
+            )
+            base_folded = symbolize_sampler_dir(prof_base_dir / "sampler")
+            cur_folded = symbolize_sampler_dir(prof_cur_dir / "sampler")
+            profiling_data = analyze_folded_pair(base_folded, cur_folded)
+        except Exception as exc:
+            print(f"[profiler] warning: profiling pass failed ({exc}); continuing without CPU profile", flush=True)
+            profiling_data = None
+            base_folded, cur_folded = None, None
+    else:
+        base_folded, cur_folded = None, None
 
     overall = worst_verdict(verdicts)
     elapsed = round(time.monotonic() - t_start, 1)
-
-    report_dir = REPO_ROOT / "reports" / date_str
-    charts_dir = report_dir / "charts"
-    report_rel_path = f"reports/{date_str}/REPORT.md"
 
     base_meta = builder.commit_info(base_sha)
     head_meta = builder.commit_info(head_sha)
     numa_note = ""
     if shutil.which("numactl") and bench_cfg.get("master_numa_node") is not None:
         numa_note = (
-            f", NUMA pinned (master=node{bench_cfg['master_numa_node']}, "
-            f"bench=node{bench_cfg.get('bench_numa_node', 'any')})"
+            f", NUMA pinned (master=node{int(bench_cfg['master_numa_node'])}, "
+            f"bench=node{int(bench_cfg['bench_numa_node']) if bench_cfg.get('bench_numa_node') is not None else 'any'})"
         )
     build_summary = (
-        f"{cfg['build']['build_type']} ({cfg['build']['cxx_flags']}), "
+        f"{head_art.build_type} ({head_art.cxx_flags}), "
         f"jemalloc={'ON' if head_art.jemalloc_linked else 'OFF'} "
         f"(base={base_art.jemalloc_linked}, cur={head_art.jemalloc_linked}), "
         f"rpc_threads={bench_cfg['rpc_threads']}, speed={bench_cfg['speed']}{numa_note}"
     )
 
-    run_record: dict[str, Any] = {
-        "run_id": run_id,
-        "date": date_str,
-        "base_date": base_meta["committed_at"][:10],
-        "head_date": head_meta["committed_at"][:10],
-        "month": month_str,
-        "timestamp": now.isoformat(timespec="seconds"),
-        "schedule_mode": cfg["schedule_mode"],
-        "upstream_repo": cfg["upstream"]["repo"],
-        "tracker_repo": cfg["tracker"]["repo"],
-        "base_sha": base_sha,
-        "base_short": base_short,
-        "head_sha": head_sha,
-        "head_short": head_short,
-        "overall_verdict": overall,
-        "elapsed_seconds": elapsed,
-        "total_commits": len(all_commits),
-        "store_commits": store_commits,
-        "all_commits": all_commits,
-        "build_summary": build_summary,
-        "host_summary": host_summary(cfg),
-        "perf_profile": perf_profile,
-        "profiles": profile_summaries,
-        "bisect": bisect_result,
-        "report_rel_path": report_rel_path,
-        "flamegraph_rel_docs": flamegraph_rel_docs,
-    }
+    # Build ALL artifacts (history.jsonl, charts, REPORT.md, summary.json, SVG) inside
+    # an isolated staging dir FIRST so formal REPO_ROOT files and baseline history are
+    # NEVER mutated until remote GitHub publishing succeeds.
+    stage_root = run_work_dir / ("stage" if is_formal else "preview")
+    shutil.rmtree(stage_root, ignore_errors=True)
+    report_dir = stage_root / "reports" / date_str
+    charts_dir = report_dir / "charts"
+    report_rel_path = f"reports/{date_str}/REPORT.md"
 
-    # Upsert today's record in history.jsonl (replacing if same date & commit range is re-run)
-    history_path.parent.mkdir(parents=True, exist_ok=True)
-    existing_all = load_history(history_path, max_points=10000)
-    replaced = False
-    for idx_h, prev in enumerate(existing_all):
-        if (
-            prev.get("date") == date_str
-            and prev.get("base_sha") == base_sha
-            and prev.get("head_sha") == head_sha
+    if (
+        profiling_data
+        and profiling_data.get("base_samples", 0) >= 50
+        and profiling_data.get("cur_samples", 0) >= 50
+        and base_folded is not None
+        and cur_folded is not None
+    ):
+        svg_name = f"diff-flamegraph-{perf_profile}.svg"
+        docs_svg = stage_root / "docs" / date_str / svg_name
+        if render_diff_flamegraph_svg(
+            base_folded=base_folded,
+            cur_folded=cur_folded,
+            title=f"Mooncake Master Diff FlameGraph ({perf_profile}: {base_short} -> {head_short})",
+            out_svg=docs_svg,
         ):
-            existing_all[idx_h] = run_record
-            replaced = True
-            break
-    if not replaced:
-        existing_all.append(run_record)
-    history_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in existing_all) + "\n",
-        encoding="utf-8",
-    )
-    updated_history = existing_all[-365:]
-
-    charts = generate_trend_charts(history_path, charts_dir)
+            flamegraph_rel_docs = f"{date_str}/{svg_name}"
 
     triage_payload = {
         "overall_verdict": overall,
@@ -752,15 +1488,60 @@ def main() -> int:
         "diff_stat": builder.diff_stat(base_sha, head_sha, paths=cfg["upstream"]["store_watch_paths"]),
     }
     llm_env_path = Path(os.path.expanduser(cfg["paths"].get("llm_env_file", "")))
-    triage_md, triage_source = generate_triage(triage_payload, llm_env_file=llm_env_path)
-    run_record["triage_source"] = triage_source
+    triage_md, triage_source = generate_triage(
+        triage_payload, llm_env_file=llm_env_path, dry_run=not is_formal
+    )
+
+    run_record: dict[str, Any] = {
+        "run_id": run_id,
+        "run_kind": run_kind,
+        "date": date_str,
+        "base_date": base_meta["committed_at"][:10],
+        "head_date": head_meta["committed_at"][:10],
+        "month": month_str,
+        "timestamp": now.isoformat(timespec="seconds"),
+        "schedule_mode": cfg["schedule_mode"],
+        "runs_per_profile": int(bench_cfg["runs"]),
+        "upstream_repo": cfg["upstream"]["repo"],
+        "tracker_repo": cfg["tracker"]["repo"],
+        "tracker_branch": cfg["tracker"]["branch"],
+        "base_sha": base_sha,
+        "base_short": base_short,
+        "head_sha": head_sha,
+        "head_short": head_short,
+        "build_fingerprint": head_art.fingerprint,
+        "overall_verdict": overall,
+        "confirmed_regression": any_confirmed_regression,
+        "elapsed_seconds": elapsed,
+        "total_commits": len(all_commits),
+        "store_commits": store_commits,
+        "all_commits": all_commits,
+        "build_summary": build_summary,
+        "host_summary": host_summary(cfg),
+        "perf_profile": perf_profile,
+        "profiles": profile_summaries,
+        "bisect": bisect_result,
+        "triage_source": triage_source,
+        "report_rel_path": report_rel_path,
+        "flamegraph_rel_docs": flamegraph_rel_docs,
+    }
+
+    # Copy authoritative committed history into stage_root and upsert there
+    # (zero truncation even if working tree was tampered with, zero formal mutation yet).
+    staged_history_path = stage_root / "history" / "history.jsonl"
+    staged_history_path.parent.mkdir(parents=True, exist_ok=True)
+    if is_formal and committed_history_bytes is not None:
+        staged_history_path.write_bytes(committed_history_bytes)
+    elif history_path.is_file():
+        staged_history_path.write_bytes(history_path.read_bytes())
+    updated_history = upsert_history_atomic(staged_history_path, run_record)
+
+    charts = generate_trend_charts(staged_history_path, charts_dir)
 
     pages_base = cfg["tracker"]["pages_base_url"].rstrip("/")
     flamegraph_url = f"{pages_base}/{flamegraph_rel_docs}" if flamegraph_rel_docs else None
 
-    chart_rel = {
-        k: f"charts/{p.name}" for k, p in charts.items()
-    }
+    chart_rel = {k: f"charts/{p.name}" for k, p in charts.items()}
     archive_md = render_archive_report(
         run_record=run_record,
         triage_md=triage_md,
@@ -769,32 +1550,52 @@ def main() -> int:
         flamegraph_url=flamegraph_url,
     )
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / "REPORT.md").write_text(archive_md, encoding="utf-8")
-    (report_dir / "summary.json").write_text(
-        json.dumps(
-            {"run": run_record, "profiling": profiling_data}, indent=2, ensure_ascii=False
-        )
-        + "\n",
-        encoding="utf-8",
+    atomic_write_text(report_dir / "REPORT.md", archive_md)
+    atomic_write_text(
+        report_dir / "summary.json",
+        json.dumps({"run": run_record, "profiling": profiling_data}, indent=2, ensure_ascii=False) + "\n",
     )
 
-    # Update latest charts copy in reports/latest/ as well
-    latest_charts = REPO_ROOT / "reports" / "latest" / "charts"
+    latest_charts = stage_root / "reports" / "latest" / "charts"
     latest_charts.mkdir(parents=True, exist_ok=True)
     for p in charts.values():
         shutil.copy2(p, latest_charts / p.name)
 
+    if not is_formal:
+        print(
+            f"[daily] preview ({run_kind}) complete under {stage_root}; formal history untouched. "
+            f"verdict={overall.upper()} in {elapsed:.1f}s",
+            flush=True,
+        )
+        builder.prune_work_dirs(active_run_id=run_id)
+        return 0 if overall in ("pass", "inconclusive") else 1
+
+    # Explicit manifest of staged files to publish atomically via GitHub API.
+    artifact_rel_paths = [
+        "history/history.jsonl",
+        f"reports/{date_str}/REPORT.md",
+        f"reports/{date_str}/summary.json",
+    ]
+    for p in charts.values():
+        artifact_rel_paths.append(f"reports/{date_str}/charts/{p.name}")
+        artifact_rel_paths.append(f"reports/latest/charts/{p.name}")
+    if flamegraph_rel_docs:
+        artifact_rel_paths.append(f"docs/{flamegraph_rel_docs}")
+
     token_file = Path(os.path.expanduser(cfg["paths"]["github_token_file"]))
-    token = "" if args.dry_run else load_github_token(token_file)
+    token = load_github_token(token_file)
 
     tracker_sha = push_tracker_artifacts(
         repo_root=REPO_ROOT,
         cfg=cfg,
         commit_msg=f"bench({date_str}): {overall.upper()} {base_short}..{head_short}",
         token=token,
-        dry_run=args.dry_run,
+        artifact_paths=artifact_rel_paths,
+        source_root=stage_root,
+        dry_run=False,
     )
-    if not args.dry_run and flamegraph_rel_docs:
+
+    if flamegraph_rel_docs:
         ensure_github_pages(cfg["tracker"]["repo"], token)
 
     tracker_repo = cfg["tracker"]["repo"]
@@ -820,19 +1621,24 @@ def main() -> int:
         profiling=profiling_data,
         links=links,
     )
-    # Write rendered issue previews to run_work_dir (not committed into reports/
-    # so archived markdown never contains pre-push stale commit SHAs).
-    (run_work_dir / "issue_body.md").write_text(tracking_body, encoding="utf-8")
-    (run_work_dir / "issue_comment.md").write_text(daily_comment, encoding="utf-8")
+    atomic_write_text(run_work_dir / "issue_body.md", tracking_body)
+    atomic_write_text(run_work_dir / "issue_comment.md", daily_comment)
 
-    if not args.dry_run and not args.no_issue and cfg["issue"].get("enabled", True):
+    if not args.no_issue and cfg["issue"].get("enabled", True):
         reg_alert = None
-        if overall == "regression":
+        if (
+            overall == "regression"
+            and any_confirmed_regression
+            and base_sha != head_sha
+        ):
             reg_alert = render_regression_alert(
                 run_record=run_record,
                 triage_md=triage_md,
                 profiling=profiling_data,
                 links=links,
+                title_prefix=cfg["issue"].get(
+                    "regression_title_prefix", "[Perf Regression] Mooncake Master"
+                ),
             )
         pub = publish_to_upstream_issue(
             cfg=cfg,
@@ -843,11 +1649,13 @@ def main() -> int:
             regression_alert=reg_alert,
             target_repo_override=args.target_issue_repo,
             date_str=date_str,
+            alert_marker=f"<!-- mooncake-bench-tracker:alert:{base_sha}..{head_sha} -->",
         )
         print(f"[daily] published upstream issue: {json.dumps(pub)}", flush=True)
     else:
-        print(f"[daily] skipped upstream issue publish (dry_run={args.dry_run}, no_issue={args.no_issue})", flush=True)
+        print(f"[daily] skipped upstream issue publish (no_issue={args.no_issue})", flush=True)
 
+    builder.prune_work_dirs(active_run_id=run_id)
     print(f"[daily] completed run_id={run_id} verdict={overall.upper()} in {elapsed:.1f}s", flush=True)
     return 0 if overall in ("pass", "inconclusive") else 1
 

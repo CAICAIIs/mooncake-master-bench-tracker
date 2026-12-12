@@ -2,8 +2,8 @@
 """Render English Markdown artifacts:
 1. Full archived REPORT.md in the tracker repository
 2. Rolling monthly upstream GitHub Issue Body (live dashboard + trend charts)
-3. Daily upstream GitHub Issue Comment (concise A/B tables + collapsible perf details)
-4. Standalone Regression Alert Issue Body (only on confirmed REGRESSION)
+3. Daily/Weekly upstream GitHub Issue Comment (concise A/B tables + collapsible perf details)
+4. Standalone Regression Alert Issue Body (only on confirmed formal REGRESSION)
 """
 
 from __future__ import annotations
@@ -40,19 +40,30 @@ def _pp(val: float | None) -> str:
     return f"{sign}{val:.2f}pp"
 
 
+def _num(val: float | None, fmt: str = "{:.2f}") -> str:
+    if val is None:
+        return "N/A"
+    return fmt.format(val)
+
+
+def _esc_md(text: str) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ").strip()
+
+
 def _ab_tables(profiles: dict[str, Any]) -> str:
     lines = [
         "### A/B Throughput & Latency (`base → current`)",
         "",
-        "| Profile | Amplify | Verdict | Ops/s (base → cur, Δ%) | Keys/s (base → cur, Δ%) | Put p50 / p99 ms (cur, Δp50 / Δp99) | Get p50 / p99 ms (cur, Δp50 / Δp99) | Exist p50 / p99 ms (cur, Δp50 / Δp99) |",
+        "| Profile | Amplify | Verdict | Ops/s (base → cur, Δ%, spread) | Keys/s (base → cur, Δ%) | Put p50 / p99 ms (cur, Δp50 / Δp99) | Get p50 / p99 ms (cur, Δp50 / Δp99) | Exist p50 / p99 ms (cur, Δp50 / Δp99) |",
         "| :--- | :---: | :---: | :--- | :--- | :--- | :--- | :--- |",
     ]
     for name, p in profiles.items():
         v = p["verdict"]
         badge = f"{VERDICT_ICON.get(v, '')} {VERDICT_BADGE.get(v, v.upper())}"
+        spread_s = f", ±{p['rps_spread_pct']:.1f}%" if p.get("rps_spread_pct") is not None else ""
         lines.append(
             f"| `{name}` | {p['amplify']} | {badge} | "
-            f"{p['base_ops_per_sec']:.1f} → {p['cur_ops_per_sec']:.1f} ({_pct(p['ops_delta_pct'])}) | "
+            f"{p['base_ops_per_sec']:.1f} → {p['cur_ops_per_sec']:.1f} ({_pct(p['ops_delta_pct'])}{spread_s}) | "
             f"{p['base_keys_per_sec']:.0f} → {p['cur_keys_per_sec']:.0f} ({_pct(p['keys_delta_pct'])}) | "
             f"{p['cur_put_p50_ms']:.2f} / {p['cur_put_p99_ms']:.2f} ({_pct(p['put_p50_delta_pct'])} / {_pct(p['put_p99_delta_pct'])}) | "
             f"{p['cur_get_p50_ms']:.2f} / {p['cur_get_p99_ms']:.2f} ({_pct(p['get_p50_delta_pct'])} / {_pct(p['get_p99_delta_pct'])}) | "
@@ -62,33 +73,46 @@ def _ab_tables(profiles: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "### Memory & Eviction Health (`jemalloc`, observed pass)",
+            "### Memory & Eviction Health (`jemalloc`, clean observed pass, synchronized `B/key`)",
             "",
-            "| Profile | Peak RSS (base → cur GiB) | Bytes / Key (base → cur, Δ%) | Peak Util% (base → cur) | Evict Max Pass (base → cur ms) | Scan Ratio avg/max (cur) | AllocFail (cur) | `read_evicted` Δ |",
+            "| Profile | Peak RSS (base → cur GiB) | Sync Bytes / Key (base → cur, Δ%) | Peak Util% (base → cur) | Evict Max Pass (base → cur ms) | Scan Ratio avg/max (cur) | AllocFail (cur) | `read_evicted` Δ |",
             "| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |",
         ]
     )
     for name, p in profiles.items():
         if p.get("allow_eviction", True):
-            ev_cell = (
-                f"{p['base_evict_pass_max_ms']:.1f} → {p['cur_evict_pass_max_ms']:.1f} "
-                f"({_pct(p['evict_max_delta_pct'])})"
-                if (p.get("base_evict_passes", 0) > 0 or p.get("cur_evict_passes", 0) > 0)
-                else "0 passes"
-            )
+            if p.get("cur_evict_pass_max_ms") is not None or p.get("base_evict_pass_max_ms") is not None:
+                ev_cell = (
+                    f"{_num(p.get('base_evict_pass_max_ms'), '{:.1f}')} → "
+                    f"{_num(p.get('cur_evict_pass_max_ms'), '{:.1f}')} "
+                    f"({_pct(p.get('evict_max_delta_pct'))})"
+                )
+            elif p.get("cur_evict_passes", 0) == 0:
+                ev_cell = "0 passes"
+            else:
+                ev_cell = "N/A"
             scan_cell = (
                 f"{p['cur_scan_ratio_avg']:.2f}x / {p['cur_scan_ratio_max']:.2f}x"
-                if p.get("cur_evict_passes", 0) > 0
+                if p.get("cur_scan_ratio_avg") is not None and p.get("cur_scan_ratio_max") is not None
                 else "N/A"
             )
         else:
             ev_cell = "N/A (no-evict)"
             scan_cell = "N/A"
+
+        rss_cell = f"{_num(p.get('base_peak_rss_gib'), '{:.3f}')} → {_num(p.get('cur_peak_rss_gib'), '{:.3f}')}"
+        bpk_cell = (
+            f"{_num(p.get('base_bytes_per_key'), '{:.1f}')} → "
+            f"{_num(p.get('cur_bytes_per_key'), '{:.1f}')} ({_pct(p.get('bpk_delta_pct'))})"
+        )
+        util_cell = (
+            f"{_num(p.get('base_peak_util_pct'), '{:.1f}%')} → "
+            f"{_num(p.get('cur_peak_util_pct'), '{:.1f}%')}"
+        )
+        af_cell = str(p["cur_alloc_fail"]) if p.get("cur_alloc_fail") is not None else "N/A"
         lines.append(
-            f"| `{name}` | {p['base_peak_rss_gib']:.3f} → {p['cur_peak_rss_gib']:.3f} | "
-            f"{p['base_bytes_per_key']:.1f} → {p['cur_bytes_per_key']:.1f} ({_pct(p['bpk_delta_pct'])}) | "
-            f"{p['base_peak_util_pct']:.1f}% → {p['cur_peak_util_pct']:.1f}% | "
-            f"{ev_cell} | {scan_cell} | {p['cur_alloc_fail']} | {_pp(p['read_evicted_delta_pp'])} |"
+            f"| `{name}` | {rss_cell} | {bpk_cell} | {util_cell} | "
+            f"{ev_cell} | {scan_cell} | {af_cell} | {_pp(p.get('read_evicted_delta_pp'))} |"
         )
     return "\n".join(lines)
 
@@ -106,7 +130,7 @@ def _profiling_section(
     if flamegraph_url:
         inner.append(
             f"**Interactive Diff FlameGraph (SVG)**: [Open Diff FlameGraph for `{perf_profile}`]({flamegraph_url}) "
-            f"(red = CPU% increased vs base, blue = decreased; hover any frame to inspect)"
+            f"(red = CPU% increased vs base, blue = decreased; hover to inspect, click to zoom)"
         )
         inner.append("")
 
@@ -114,13 +138,13 @@ def _profiling_section(
         [
             f"#### CPU Subsystem Breakdown (`{perf_profile}`, 99Hz SIGPROF, base={profiling['base_samples']} / cur={profiling['cur_samples']} samples)",
             "",
-            "| Subsystem | Current CPU% | Base CPU% | Δ% |",
+            "| Subsystem | Current CPU% | Base CPU% | Δpp |",
             "| :--- | :---: | :---: | :---: |",
         ]
     )
     for row in profiling.get("subsystems", []):
         inner.append(
-            f"| {row['subsystem']} | **{row['cur_pct']:.2f}%** | {row['base_pct']:.2f}% | {_pct(row['delta_pct'])} |"
+            f"| {row['subsystem']} | **{row['cur_pct']:.2f}%** | {row['base_pct']:.2f}% | {_pp(row['delta_pct'])} |"
         )
 
     inner.extend(
@@ -129,7 +153,7 @@ def _profiling_section(
             "#### Top 15 Leaf (Self) CPU Hotspots",
             "",
             "```text",
-            f"{'Self%':>7} {'Inc%':>7} {'Delta%':>8}  Function",
+            f"{'Self%':>7} {'Inc%':>7} {'Δpp':>8}  Function",
         ]
     )
     for row in profiling.get("top_self", [])[:15]:
@@ -145,7 +169,7 @@ def _profiling_section(
                 "#### Top 15 Mooncake / Core Inclusive Hotspots",
                 "",
                 "```text",
-                f"{'Inc%':>7} {'Self%':>7} {'Delta%':>8}  Function",
+                f"{'Inc%':>7} {'Self%':>7} {'Δpp':>8}  Function",
             ]
         )
         for row in profiling["top_inclusive"][:15]:
@@ -158,13 +182,29 @@ def _profiling_section(
         inner.extend(
             [
                 "",
-                "#### A/B Top Self CPU% Increases (`current - base`)",
+                "#### A/B Top Self CPU Increases (`current - base`, in pp)",
                 "",
                 "```text",
-                f"{'Delta%':>8} {'Base%':>7} {'Cur%':>7}  Function",
+                f"{'Δpp':>8} {'Base%':>7} {'Cur%':>7}  Function",
             ]
         )
-        for row in profiling["top_increases"][:12]:
+        for row in profiling["top_increases"][:10]:
+            inner.append(
+                f"{row['delta_pct']:+8.2f} {row['base_pct']:7.2f} {row['cur_pct']:7.2f}  {row['function']}"
+            )
+        inner.append("```")
+
+    if profiling.get("top_decreases"):
+        inner.extend(
+            [
+                "",
+                "#### A/B Top Self CPU Decreases (`current - base`, in pp)",
+                "",
+                "```text",
+                f"{'Δpp':>8} {'Base%':>7} {'Cur%':>7}  Function",
+            ]
+        )
+        for row in profiling["top_decreases"][:8]:
             inner.append(
                 f"{row['delta_pct']:+8.2f} {row['base_pct']:7.2f} {row['cur_pct']:7.2f}  {row['function']}"
             )
@@ -191,12 +231,15 @@ def render_daily_comment(
     upstream = run_record["upstream_repo"]
     base_short = run_record["base_short"]
     head_short = run_record["head_short"]
+    mode_label = str(run_record.get("schedule_mode", "daily")).capitalize()
     compare_url = (
         f"https://github.com/{upstream}/compare/{run_record['base_sha']}...{run_record['head_sha']}"
     )
+    marker = f"<!-- mooncake-bench-tracker:daily:{run_record['date']} -->"
 
     header = [
-        f"## {icon} Daily A/B Report — `{run_record['date']}` (`{badge}`)",
+        marker,
+        f"## {icon} {mode_label} A/B Report — `{run_record['date']}` (`{badge}`)",
         "",
         f"- **Commits**: [`{base_short}...{head_short}`]({compare_url}) "
         f"(`{run_record['total_commits']}` total, **{len(run_record['store_commits'])}** in `mooncake-store/` + `mooncake-common/`)",
@@ -220,10 +263,10 @@ def render_daily_comment(
     if prof_sec:
         header.extend(["", prof_sec])
 
-    # Include commit list if any
     if run_record.get("all_commits"):
         c_lines = [
-            f"- [`{c['short_sha']}`](https://github.com/{upstream}/commit/{c['sha']}) {c['subject']} (*{c['author']}*)"
+            f"- [`{c['short_sha']}`](https://github.com/{upstream}/commit/{c['sha']}) "
+            f"{_esc_md(c['subject'])} (*{_esc_md(c['author'])}*)"
             for c in run_record["all_commits"][:25]
         ]
         if len(run_record["all_commits"]) > 25:
@@ -251,11 +294,12 @@ def render_archive_report(
     icon = VERDICT_ICON.get(v, "")
     badge = VERDICT_BADGE.get(v, v.upper())
     upstream = run_record["upstream_repo"]
+    mode_label = str(run_record.get("schedule_mode", "daily")).capitalize()
     compare_url = (
         f"https://github.com/{upstream}/compare/{run_record['base_sha']}...{run_record['head_sha']}"
     )
     lines = [
-        f"# Mooncake Master Daily Benchmark Report — {run_record['date']} ({icon} {badge})",
+        f"# Mooncake Master {mode_label} Benchmark Report — {run_record['date']} ({icon} {badge})",
         "",
         f"- **Verdict**: {icon} **{badge}**",
         f"- **Range**: [`{run_record['base_short']} → {run_record['head_short']}`]({compare_url})",
@@ -300,24 +344,27 @@ def render_tracking_issue_body(
     links: dict[str, str],
     history_limit: int = 14,
 ) -> str:
-    """Render the top-level rolling monthly Tracking Issue body."""
     v = latest_run["overall_verdict"]
     icon = VERDICT_ICON.get(v, "")
     badge = VERDICT_BADGE.get(v, v.upper())
     upstream = latest_run["upstream_repo"]
     tracker = latest_run["tracker_repo"]
+    tracker_branch = latest_run.get("tracker_branch", "main")
+    runs_per_profile = latest_run.get("runs_per_profile", 3)
     compare_url = (
         f"https://github.com/{upstream}/compare/{latest_run['base_sha']}...{latest_run['head_sha']}"
     )
+    marker = f"<!-- mooncake-bench-tracker:monthly:{month_str} -->"
 
     lines = [
+        marker,
         f"# Mooncake Master Automated Benchmark Tracker ({month_str})",
         "",
         "Automated A/B performance regression tracking for `mooncake_master` using upstream "
         "[`master_trace_bench`](https://github.com/kvcache-ai/Mooncake/pull/5893). "
         "Each run compares the previous benchmarked `main` commit against the latest `main` HEAD "
         "via interleaved `master_trace_runner.py` + `master_trace_gate.py`, followed by an isolated "
-        "telemetry & 99Hz CPU profiling pass.",
+        "memory/eviction observation pass and a separate 99Hz CPU profiling pass.",
         "",
         f"> **Latest Status ({latest_run['date']})**: {icon} **{badge}** · "
         f"[`{latest_run['base_short']}...{latest_run['head_short']}`]({compare_url}) · "
@@ -327,8 +374,8 @@ def render_tracking_issue_body(
         "### Benchmark Methodology",
         f"- **Build**: `{latest_run['build_summary']}`",
         f"- **Host**: `{latest_run['host_summary']}`",
-        "- **Gate**: Noise-aware interleaved A/B (`runs=3` per profile); confirmed regressions trigger automatic re-verification and `git bisect` across `mooncake-store/` commits.",
-        "- **Issue Hygiene**: Daily reports are posted as comments below this rolling monthly issue; standalone alert issues are opened only on confirmed regressions.",
+        f"- **Gate**: Noise-aware interleaved A/B (`runs={runs_per_profile}` per profile); confirmed regressions trigger independent re-verification and bounded `git bisect` across `mooncake-store/` commits.",
+        "- **Issue Hygiene**: Scheduled reports are posted as comments below this rolling monthly issue; standalone alert issues are opened only on confirmed regressions.",
         "",
         "## Trend Charts",
         "",
@@ -343,7 +390,6 @@ def render_tracking_issue_body(
 
     lines.extend(["## Latest Snapshot", "", _ab_tables(latest_run["profiles"]), ""])
 
-    # Recent runs history table
     recent = list(reversed(history_rows[-history_limit:]))
     lines.extend(
         [
@@ -360,17 +406,17 @@ def render_tracking_issue_body(
         p0 = r.get("profiles", {}).get("fast25-toolagent") or next(iter(r.get("profiles", {}).values()), {})
         ops_d = _pct(p0.get("ops_delta_pct")) if p0 else "N/A"
         p99_d = _pct(p0.get("put_p99_delta_pct")) if p0 else "N/A"
-        bpk = f"{p0['cur_bytes_per_key']:.1f}" if p0 and p0.get("cur_bytes_per_key") else "N/A"
+        bpk = f"{p0['cur_bytes_per_key']:.1f}" if p0 and p0.get("cur_bytes_per_key") is not None else "N/A"
         rep_rel = r.get("report_rel_path", "")
         rep_link = (
-            f"[REPORT.md](https://github.com/{tracker}/blob/main/{rep_rel})" if rep_rel else "—"
+            f"[REPORT.md](https://github.com/{tracker}/blob/{tracker_branch}/{rep_rel})" if rep_rel else "—"
         )
         lines.append(
             f"| `{r['date']}` | [`{r['base_short']}..{r['head_short']}`]({cmp_u}) | "
             f"{len(r.get('store_commits', []))} | {rbadge} | {ops_d} | {p99_d} | {bpk} | {rep_link} |"
         )
 
-    lines.extend(["", "---", "*Detailed daily reports are posted as comments below.*"])
+    lines.extend(["", "---", "*Detailed per-run reports are posted as comments below.*"])
     return "\n".join(lines) + "\n"
 
 
@@ -380,28 +426,50 @@ def render_regression_alert(
     profiling: dict[str, Any] | None,
     links: dict[str, str],
     tracking_issue_url: str | None = None,
+    title_prefix: str = "[Perf Regression] Mooncake Master",
 ) -> tuple[str, str]:
+    """Build a standalone regression alert issue. Requires a confirmed formal
+    regression on distinct commits.
+    """
+    if run_record.get("overall_verdict") != "regression":
+        raise ValueError("render_regression_alert requires overall_verdict == 'regression'")
+    if run_record.get("base_sha") == run_record.get("head_sha"):
+        raise ValueError("render_regression_alert cannot be called on a same-commit stability check")
+
     regressed = [n for n, p in run_record["profiles"].items() if p["verdict"] == "regression"]
-    primary = regressed[0] if regressed else next(iter(run_record["profiles"]))
+    if not regressed:
+        raise ValueError("render_regression_alert requires at least one regressed profile")
+
+    primary = regressed[0]
     p = run_record["profiles"][primary]
     title = (
-        f"[Perf Regression] Mooncake Master on `{primary}` "
+        f"{title_prefix} on `{primary}` "
         f"(Ops/s {_pct(p['ops_delta_pct'])}, Put p99 {_pct(p['put_p99_delta_pct'])}) "
         f"[{run_record['base_short']}..{run_record['head_short']}]"
     )
+    marker = (
+        f"<!-- mooncake-bench-tracker:alert:{run_record['base_sha']}..{run_record['head_sha']} -->"
+    )
     body_lines = [
-        f"Automated regression alert confirmed after re-verification by "
+        marker,
+        f"Automated regression alert confirmed after independent re-verification by "
         f"[Mooncake Master Benchmark Tracker](https://github.com/{run_record['tracker_repo']}).",
         "",
     ]
     if tracking_issue_url:
         body_lines.append(f"- **Monthly Tracker**: {tracking_issue_url}")
-    if run_record.get("bisect") and run_record["bisect"].get("culprit_sha"):
-        b = run_record["bisect"]
-        body_lines.append(
-            f"- **Automated `git bisect` Culprit**: "
-            f"[`{b['culprit_short']}`](https://github.com/{run_record['upstream_repo']}/commit/{b['culprit_sha']}) "
-            f"— {b.get('culprit_subject', '')}"
-        )
+    b = run_record.get("bisect")
+    if b:
+        if b.get("status") == "confirmed" and b.get("culprit_sha"):
+            body_lines.append(
+                f"- **Automated `git bisect` Culprit** (verified in {b.get('steps', 0)} step(s)): "
+                f"[`{b['culprit_short']}`](https://github.com/{run_record['upstream_repo']}/commit/{b['culprit_sha']}) "
+                f"— {_esc_md(b.get('culprit_subject', ''))}"
+            )
+        elif b.get("suspect_range"):
+            body_lines.append(
+                f"- **Automated `git bisect` Suspect Range** (`{b.get('status', 'unresolved')}`): "
+                f"`{b['suspect_range']}` — {_esc_md(b.get('reason', ''))}"
+            )
     body_lines.extend(["", render_daily_comment(run_record, triage_md, profiling, links)])
     return title, "\n".join(body_lines)

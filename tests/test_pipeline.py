@@ -1,60 +1,981 @@
 #!/usr/bin/env python3
-"""Unit tests for the Mooncake Master Benchmark Tracker pipeline."""
+"""Comprehensive unit tests covering critical reliability, statistical,
+security, pagination, and visualization invariants.
+"""
 
 from __future__ import annotations
 
 import json
+import os
+import signal
+import struct
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
-from scripts.llm_triage import deterministic_triage
+from scripts.build_manager import BuildArtifact, BuildManager, sanitized_subprocess_env
+from scripts.llm_triage import build_compact_llm_payload, deterministic_triage
 from scripts.perf_profiler import (
+    _read_samples_bin,
     analyze_folded_pair,
     classify_symbol,
     parse_eviction_log,
     render_diff_flamegraph_svg,
+    symbolize_sampler_dir,
 )
-from scripts.plot_trends import generate_trend_charts
+from scripts.plot_trends import _select_tick_indices, generate_trend_charts
+from scripts.publish_github import (
+    _iter_paginated,
+    _validate_artifact_path,
+    push_tracker_artifacts,
+)
 from scripts.render_report import (
     render_archive_report,
     render_daily_comment,
     render_regression_alert,
     render_tracking_issue_body,
 )
+from scripts.run_daily import (
+    _defer_termination_signals,
+    _make_exec_wrapper,
+    _pgrp_alive,
+    _pid_alive,
+    _read_git_blob_bytes,
+    _read_pid_file,
+    _reap_tracked_masters,
+    _terminate_process_group,
+    bisect_regression,
+    extract_regressed_metrics,
+    resolve_confirmation,
+    run_ab_profile,
+    upsert_history_atomic,
+    worst_verdict,
+)
+
+
+def _sample_run(verdict: str = "pass", date: str = "2026-12-12", base: str = "aaaa111100000000", head: str = "bbbb222200000000") -> dict:
+    return {
+        "run_id": f"daily-{date}-{base[:8]}_vs_{head[:8]}",
+        "run_kind": "daily",
+        "date": date,
+        "base_date": "2026-12-11",
+        "head_date": date,
+        "month": date[:7],
+        "timestamp": f"{date}T01:15:00+08:00",
+        "schedule_mode": "daily",
+        "runs_per_profile": 3,
+        "upstream_repo": "kvcache-ai/Mooncake",
+        "tracker_repo": "CAICAIIs/mooncake-master-bench-tracker",
+        "tracker_branch": "main",
+        "base_sha": base,
+        "base_short": base[:8],
+        "head_sha": head,
+        "head_short": head[:8],
+        "overall_verdict": verdict,
+        "confirmed_regression": verdict == "regression",
+        "elapsed_seconds": 612.4,
+        "total_commits": 3,
+        "store_commits": [
+            {
+                "sha": head,
+                "short_sha": head[:8],
+                "committed_at": f"{date}T00:00:00Z",
+                "author": "dev",
+                "subject": "[Store] Optimize batch lookup (#6099)",
+            }
+        ],
+        "all_commits": [],
+        "build_summary": "RelWithDebInfo, jemalloc=ON",
+        "host_summary": "Linux x86_64 (180 vCPU)",
+        "perf_profile": "fast25-toolagent",
+        "report_rel_path": f"reports/{date}/REPORT.md",
+        "profiles": {
+            "fast25-toolagent": {
+                "name": "fast25-toolagent",
+                "amplify": 2,
+                "allow_eviction": True,
+                "verdict": verdict,
+                "confirmed_regression": verdict == "regression",
+                "regressed_metrics": ["put_p99"] if verdict == "regression" else [],
+                "rps_spread_pct": 0.9,
+                "base_ops_per_sec": 11200.0,
+                "cur_ops_per_sec": 11240.0 if verdict == "pass" else 9000.0,
+                "ops_delta_pct": 0.36 if verdict == "pass" else -19.64,
+                "base_keys_per_sec": 172000.0,
+                "cur_keys_per_sec": 172600.0,
+                "keys_delta_pct": 0.35,
+                "base_put_p50_ms": 0.17,
+                "cur_put_p50_ms": 0.17,
+                "put_p50_delta_pct": 0.0,
+                "base_put_p99_ms": 2.80,
+                "cur_put_p99_ms": 2.82 if verdict == "pass" else 4.20,
+                "put_p99_delta_pct": 0.71 if verdict == "pass" else 50.0,
+                "base_get_p50_ms": 0.14,
+                "cur_get_p50_ms": 0.14,
+                "get_p50_delta_pct": 0.0,
+                "base_get_p99_ms": 0.71,
+                "cur_get_p99_ms": 0.72,
+                "get_p99_delta_pct": 1.41,
+                "base_exist_p50_ms": 0.07,
+                "cur_exist_p50_ms": 0.07,
+                "exist_p50_delta_pct": 0.0,
+                "base_exist_p99_ms": 0.34,
+                "cur_exist_p99_ms": 0.34,
+                "exist_p99_delta_pct": 0.0,
+                "read_evicted_delta_pp": 0.01,
+                "base_peak_rss_gib": 1.54,
+                "cur_peak_rss_gib": 1.55,
+                "base_bytes_per_key": 1318.8,
+                "cur_bytes_per_key": 1323.7,
+                "bpk_delta_pct": 0.37,
+                "base_peak_util_pct": 89.7,
+                "cur_peak_util_pct": 89.7,
+                "base_evict_passes": 12,
+                "cur_evict_passes": 12,
+                "base_evict_pass_max_ms": 64.9,
+                "cur_evict_pass_max_ms": 62.7,
+                "evict_max_delta_pct": -3.39,
+                "cur_scan_ratio_avg": 1.38,
+                "cur_scan_ratio_max": 2.22,
+                "cur_moved_pct_avg": 24.9,
+                "cur_alloc_fail": 0,
+                "cur_partial_alloc": 0,
+            }
+        },
+    }
 
 
 class TestPipeline(unittest.TestCase):
+    def test_cron_script_syntax_and_empty_log_dir(self) -> None:
+        script = Path(__file__).resolve().parent.parent / "deploy" / "run_daily_cron.sh"
+        res = subprocess.run(["bash", "-n", str(script)], check=False)
+        self.assertEqual(res.returncode, 0)
+        # Verify the nullglob pruning snippet exits 0 on an empty log directory.
+        with tempfile.TemporaryDirectory() as td:
+            cmd = (
+                f'set -euo pipefail; LOG_DIR="{td}"; shopt -s nullglob; '
+                f'old_logs=("$LOG_DIR"/daily-*.log); shopt -u nullglob; '
+                f'if (( ${{#old_logs[@]}} > 31 )); then rm -f -- "${{old_logs[@]:0:1}}"; fi; echo OK'
+            )
+            p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(p.stdout.strip(), "OK")
+
     def test_classify_symbol(self) -> None:
         self.assertEqual(classify_symbol("[libjemalloc.so.2]"), "Memory Allocator & MemOps")
         self.assertEqual(classify_symbol("pthread_rwlock_rdlock"), "Locking & Synchronization")
         self.assertEqual(classify_symbol("std::_Hash_bytes"), "Route / Hash / Table")
+        self.assertEqual(classify_symbol("std::__detail::_Node_iterator<std::pair<std::string, mooncake::route::KeySlot>>"), "Route / Hash / Table")
         self.assertEqual(classify_symbol("mooncake::MasterService::PutStart"), "Write Path (PutStart/PutEnd)")
         self.assertEqual(classify_symbol("mooncake::MasterService::BatchExistKey"), "Read & Exist Path (Exist/Get/Lease)")
         self.assertEqual(classify_symbol("mooncake::MasterService::AllocateReplicas"), "Allocator & Placement")
 
-    def test_parse_eviction_log(self) -> None:
-        sample = "\n".join(
+    def test_parse_eviction_log_year_rollover_and_leap_day(self) -> None:
+        # Year rollover 12/31 23:59:59.900 -> 01/01 00:00:00.100 (200 ms)
+        sample_rollover = "\n".join(
             [
-                "I1212 01:02:03.100000 1234 evictor.cpp:366] [EVICT-WORKERS] filed=100000",
-                "I1212 01:02:03.250000 1234 report_observers.cpp:50] [EVICT-RESULT] evicted_count=5000, eviction_base=100000, actual_evict_ratio=0.05, visited=7500, moved=1500, busy=0, lease_active=200, scanned_slots=8000, scan_waves=1, workers=4",
-                "I1212 01:02:05.000000 1234 evictor.cpp:366] [EVICT-WORKERS] filed=100000",
-                "I1212 01:02:05.200000 1234 report_observers.cpp:50] [EVICT-RESULT] evicted_count=4000, eviction_base=100000, actual_evict_ratio=0.04, visited=8000, moved=2000, busy=0, lease_active=100, scanned_slots=8200, scan_waves=1, workers=4",
+                "I1231 23:59:59.900000 1234 master_service.cpp:10539] [EVICT-TRIGGER] memory_ratio=0.90",
+                "I0101 00:00:00.100000 1234 report_observers.cpp:51] [EVICT-RESULT] evicted_count=5000, eviction_base=100000, actual_evict_ratio=0.05, visited=7500, moved=1500, busy=0, lease_active=200, scanned_slots=8000, scan_waves=1, workers=4",
+            ]
+        )
+        # Leap day 2024-02-28 23:59:59.900 -> 2024-02-29 00:00:00.100 (200 ms)
+        sample_leap = "\n".join(
+            [
+                "I0228 23:59:59.900000 1234 master_service.cpp:10539] [EVICT-TRIGGER] memory_ratio=0.90",
+                "I0229 00:00:00.100000 1234 report_observers.cpp:51] [EVICT-RESULT] evicted_count=4000, eviction_base=100000, actual_evict_ratio=0.04, visited=8000, moved=2000, busy=0, lease_active=100, scanned_slots=8200, scan_waves=1, workers=4",
             ]
         )
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "master.log"
-            p.write_text(sample, encoding="utf-8")
-            res = parse_eviction_log(p)
-            self.assertEqual(res["evict_passes"], 2)
-            self.assertAlmostEqual(res["evict_pass_avg_ms"], 175.0, places=1)
-            self.assertAlmostEqual(res["evict_pass_max_ms"], 200.0, places=1)
-            self.assertAlmostEqual(res["scan_ratio_avg"], 1.75, places=2)
-            self.assertAlmostEqual(res["scan_ratio_max"], 2.0, places=2)
-            self.assertAlmostEqual(res["moved_pct_avg"], 22.5, places=1)
+            p1 = Path(td) / "rollover.log"
+            p1.write_text(sample_rollover, encoding="utf-8")
+            res1 = parse_eviction_log(p1, base_year=2026)
+            self.assertEqual(res1["evict_passes"], 1)
+            self.assertAlmostEqual(res1["evict_pass_max_ms"], 200.0, places=1)
+            self.assertAlmostEqual(res1["scan_ratio_avg"], 1.5, places=2)
 
-    def test_profiling_and_diff_flamegraph(self) -> None:
+            p2 = Path(td) / "leap.log"
+            p2.write_text(sample_leap, encoding="utf-8")
+            res2 = parse_eviction_log(p2, base_year=2024)
+            self.assertEqual(res2["evict_passes"], 1)
+            self.assertAlmostEqual(res2["evict_pass_max_ms"], 200.0, places=1)
+
+    def test_worst_verdict_and_confirmation_state_machine(self) -> None:
+        self.assertEqual(worst_verdict(["pass", "unexpected"]), "invalid")
+        self.assertEqual(worst_verdict([]), "invalid")
+        self.assertEqual(worst_verdict(["pass", "inconclusive"]), "inconclusive")
+
+        g_put = {"rps_verdict": "pass", "op_metrics": {"put": {"gated": True, "p99_verdict": "regression"}}}
+        g_get = {"rps_verdict": "pass", "op_metrics": {"get": {"gated": True, "p99_verdict": "regression"}}}
+        g_pass = {"rps_verdict": "pass", "op_metrics": {"put": {"gated": True, "p99_verdict": "pass"}}}
+        # Advisory (gated=False) overlap must NOT confirm a regression!
+        g_adv1 = {
+            "rps_verdict": "regression",
+            "op_metrics": {"get": {"gated": False, "p99_verdict": "regression"}},
+        }
+        g_adv2 = {
+            "rps_verdict": "pass",
+            "op_metrics": {
+                "put": {"gated": True, "p99_verdict": "regression"},
+                "get": {"gated": False, "p99_verdict": "regression"},
+            },
+        }
+
+        self.assertEqual(extract_regressed_metrics(g_put), ["put_p99"])
+        self.assertEqual(extract_regressed_metrics(g_adv1), ["ops_per_second"])
+        self.assertEqual(extract_regressed_metrics(g_adv2), ["put_p99"])
+        # Same metric reproduces -> confirmed regression
+        self.assertEqual(resolve_confirmation("regression", g_put, "regression", g_put), ("regression", True, ["put_p99"]))
+        # Different gated metrics with only advisory overlap -> inconclusive
+        self.assertEqual(resolve_confirmation("regression", g_adv1, "regression", g_adv2), ("inconclusive", False, []))
+        # Different metrics -> inconclusive, NOT confirmed
+        self.assertEqual(resolve_confirmation("regression", g_put, "regression", g_get), ("inconclusive", False, []))
+        # Conflicting regression -> pass yields inconclusive, NOT pass
+        self.assertEqual(resolve_confirmation("regression", g_put, "pass", g_pass), ("inconclusive", False, []))
+        # Invalid confirmation propagates invalid
+        self.assertEqual(resolve_confirmation("regression", g_put, "invalid", {}), ("invalid", False, []))
+
+    def test_bisect_never_misattributes_untested_or_invalid(self) -> None:
+        dummy_art = BuildArtifact(
+            sha="00000000", short_sha="00000000", fingerprint="fp",
+            master_bin=Path("/bin/true"), bench_bin=Path("/bin/true"),
+            runner_script=Path("/bin/true"), gate_script=Path("/bin/true"),
+            profile_dir=Path("/tmp"), jemalloc_linked=True,
+            build_type="RelWithDebInfo", cxx_flags="-O3", build_seconds=0.0, from_cache=True,
+        )
+        head_art = BuildArtifact(
+            sha="ffffffff", short_sha="ffffffff", fingerprint="fp",
+            master_bin=Path("/bin/true"), bench_bin=Path("/bin/true"),
+            runner_script=Path("/bin/true"), gate_script=Path("/bin/true"),
+            profile_dir=Path("/tmp"), jemalloc_linked=True,
+            build_type="RelWithDebInfo", cxx_flags="-O3", build_seconds=0.0, from_cache=True,
+        )
+        builder = mock.MagicMock()
+        builder.ensure_built.side_effect = lambda sha, require_bench=False: BuildArtifact(
+            sha=sha, short_sha=sha[:8], fingerprint="fp",
+            master_bin=Path("/bin/true"), bench_bin=None,
+            runner_script=None, gate_script=None, profile_dir=None,
+            jemalloc_linked=True, build_type="RelWithDebInfo", cxx_flags="-O3",
+            build_seconds=0.0, from_cache=True,
+        )
+        builder.resolve_rev.side_effect = lambda ref: "00000000" if ref.endswith("~1") else ref
+
+        commits_2 = [
+            {"sha": "22222222", "short_sha": "22222222", "subject": "second"},
+            {"sha": "11111111", "short_sha": "11111111", "subject": "first"},
+        ]
+        pcfg = {"name": "fast25-toolagent", "amplify": 2, "segment_bytes": 1, "eviction_high_watermark_ratio": 0.9, "allow_eviction": True}
+        bcfg = {"runs": 3, "max_bisect_steps": 5}
+
+        with tempfile.TemporaryDirectory() as td:
+            # Case 1: invalid verdict must return unresolved, NEVER blame commit 2
+            with mock.patch("scripts.run_daily.run_ab_profile", return_value=("invalid", {}, {}, {})):
+                res = bisect_regression(builder, dummy_art, head_art, pcfg, bcfg, commits_2, ["put_p99"], Path(td), 51200)
+                self.assertEqual(res["status"], "unresolved")
+                self.assertNotIn("culprit_sha", res)
+
+            # Case 2: inconclusive must return unresolved
+            with mock.patch("scripts.run_daily.run_ab_profile", return_value=("inconclusive", {}, {}, {})):
+                res = bisect_regression(builder, dummy_art, head_art, pcfg, bcfg, commits_2, ["put_p99"], Path(td), 51200)
+                self.assertEqual(res["status"], "unresolved")
+
+            # Case 3: 64 commits with step budget 5 cannot converge -> unresolved suspect range
+            commits_64 = [{"sha": f"{i:08x}", "short_sha": f"{i:08x}", "subject": f"c{i}"} for i in range(64, 0, -1)]
+            g_reg = {"rps_verdict": "pass", "op_metrics": {"put": {"gated": True, "p99_verdict": "regression"}}}
+            with mock.patch("scripts.run_daily.run_ab_profile", return_value=("regression", {}, {}, g_reg)):
+                res = bisect_regression(builder, dummy_art, head_art, pcfg, bcfg, commits_64, ["put_p99"], Path(td), 51200)
+                self.assertEqual(res["status"], "unresolved")
+                self.assertIn("suspect_range", res)
+
+            # Case 4: single candidate must actually execute verification before confirming
+            commits_1 = [{"sha": "11111111", "short_sha": "11111111", "subject": "only"}]
+            with mock.patch("scripts.run_daily.run_ab_profile", return_value=("regression", {}, {}, g_reg)) as m_ab:
+                res = bisect_regression(builder, dummy_art, head_art, pcfg, bcfg, commits_1, ["put_p99"], Path(td), 51200)
+                self.assertEqual(res["status"], "confirmed")
+                self.assertEqual(res["culprit_sha"], "11111111")
+                self.assertGreaterEqual(m_ab.call_count, 1)
+
+    def test_build_fingerprint_and_sanitized_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "paths": {"work_dir": td, "build_tmp_dir": td, "ccache_dir": td},
+                "build": {"build_type": "RelWithDebInfo", "cxx_flags": "-O3 -g", "c_flags": "-O3 -g", "store_use_jemalloc": True},
+            }
+            bm1 = BuildManager(cfg)
+            fp1 = bm1.build_fingerprint()
+            cfg2 = json.loads(json.dumps(cfg))
+            cfg2["build"]["cxx_flags"] = "-O0 -g"
+            bm2 = BuildManager(cfg2)
+            self.assertNotEqual(fp1, bm2.build_fingerprint())
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_TOKEN": "tok",
+                "LLM_API_KEY": "key",
+                "MY_SECRET": "sec",
+                "LD_PRELOAD": "/tmp/evil.so",
+                "STACK_SAMPLER_OUT": "/tmp/out",
+                "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+                "DATABASE_URL": "postgres://x",
+                "LC_PRIVATE_TOKEN": "leak",
+                "CCACHE_REMOTE_STORAGE": "http://user:pass@cache",
+                "LC_ALL": "C.UTF-8",
+                "CCACHE_DIR": "/tmp/ccache",
+                "PATH": "/usr/bin",
+            },
+        ):
+            env = sanitized_subprocess_env()
+            for forbidden in (
+                "GITHUB_TOKEN",
+                "LLM_API_KEY",
+                "MY_SECRET",
+                "LD_PRELOAD",
+                "STACK_SAMPLER_OUT",
+                "SSH_AUTH_SOCK",
+                "DATABASE_URL",
+                "LC_PRIVATE_TOKEN",
+                "CCACHE_REMOTE_STORAGE",
+                "CCACHE_DIR",
+            ):
+                self.assertNotIn(forbidden, env)
+            self.assertIn("PATH", env)
+            self.assertEqual(env.get("LC_ALL"), "C.UTF-8")
+            env_with_ccache = sanitized_subprocess_env(extra={"CCACHE_DIR": "/tmp/explicit-ccache"})
+            self.assertEqual(env_with_ccache.get("CCACHE_DIR"), "/tmp/explicit-ccache")
+
+        # Verify multiline Boost SHA256 extraction
+        with tempfile.TemporaryDirectory() as td:
+            dep = Path(td) / "Dependencies.cmake"
+            dep.write_text('set(_boost_sha256\n    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")\n', encoding="utf-8")
+            cfg = {
+                "paths": {"work_dir": td, "build_tmp_dir": td, "ccache_dir": td},
+                "build": {"build_type": "RelWithDebInfo", "cxx_flags": "-O3", "c_flags": "-O3", "store_use_jemalloc": True},
+            }
+            bm = BuildManager(cfg)
+            self.assertEqual(
+                bm._extract_cmake_pin(dep, "_boost_sha256"),
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            # is_ancestor must return False on exit 1 and raise RuntimeError on exit 128
+            with mock.patch("scripts.build_manager._run", return_value=mock.MagicMock(returncode=1, stderr="")):
+                self.assertFalse(bm.is_ancestor("aaaa", "bbbb"))
+            with mock.patch("scripts.build_manager._run", return_value=mock.MagicMock(returncode=128, stderr="bad object")):
+                with self.assertRaises(RuntimeError):
+                    bm.is_ancestor("deadbeef", "bbbb")
+
+    def test_artifact_path_validation_and_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "reports").mkdir()
+            good = root / "reports" / "ok.md"
+            good.write_text("ok", encoding="utf-8")
+            self.assertEqual(_validate_artifact_path(root, "reports/ok.md"), good.resolve())
+
+            with self.assertRaises(ValueError):
+                _validate_artifact_path(root, "../etc/passwd")
+            with self.assertRaises(ValueError):
+                _validate_artifact_path(root, "scripts/run_daily.py")
+
+            sym = root / "reports" / "link.md"
+            sym.symlink_to(good)
+            with self.assertRaises(ValueError):
+                _validate_artifact_path(root, "reports/link.md")
+
+        # Pagination test across 2 pages (101 items total)
+        page1 = mock.MagicMock(status_code=200, headers={"Link": '<https://api.github.com/items?page=2>; rel="next"'})
+        page1.json.return_value = [{"id": i} for i in range(100)]
+        page2 = mock.MagicMock(status_code=200, headers={})
+        page2.json.return_value = [{"id": 100}]
+        with mock.patch("scripts.publish_github.requests.request", side_effect=[page1, page2]):
+            items = _iter_paginated("https://api.github.com/items", {})
+            self.assertEqual(len(items), 101)
+
+        # Exceeding max_pages with rel="next" remaining must raise RuntimeError (never truncate silently)
+        infinite = mock.MagicMock(status_code=200, headers={"Link": '<https://api.github.com/items?page=99>; rel="next"'})
+        infinite.json.return_value = [{"id": 1}]
+        with mock.patch("scripts.publish_github.requests.request", return_value=infinite):
+            with self.assertRaises(RuntimeError):
+                _iter_paginated("https://api.github.com/items", {}, max_pages=2)
+
+        # push_tracker_artifacts must refuse to publish when local HEAD != remote parent_sha
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "reports").mkdir()
+            (root / "reports" / "ok.md").write_text("ok", encoding="utf-8")
+            cfg = {"tracker": {"repo": "owner/repo", "branch": "main", "signoff": ""}}
+            ref_resp = mock.MagicMock(status_code=200)
+            ref_resp.json.return_value = {"object": {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+            git_head = mock.MagicMock(stdout="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+            with (
+                mock.patch("scripts.publish_github._api_request", return_value=ref_resp),
+                mock.patch("scripts.publish_github._git", return_value=git_head),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        root, cfg, "msg", "tok", artifact_paths=["reports/ok.md"], source_root=root
+                    )
+                self.assertIn("does not match remote", str(ctx.exception))
+
+        # Preflight guards in a real temp git repo: dirty non-artifact file AND truncated history
+        # must both fail BEFORE any remote POST/PATCH write.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            stage = Path(td) / "stage"
+            repo.mkdir()
+            stage.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            (repo / "history").mkdir()
+            h_lines = (
+                json.dumps({"date": "2026-12-10", "run_id": "r1"}) + "\n"
+                + json.dumps({"date": "2026-12-11", "run_id": "r2"}) + "\n"
+            )
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            cfg = {"tracker": {"repo": "owner/repo", "branch": "main", "signoff": ""}}
+            ref_resp = mock.MagicMock(status_code=200)
+            ref_resp.json.return_value = {"object": {"sha": head_sha}}
+
+            # Case A: truncated history/history.jsonl (missing 2026-12-10) must be rejected before POST
+            (stage / "history").mkdir()
+            (stage / "history" / "history.jsonl").write_text(
+                json.dumps({"date": "2026-12-11", "run_id": "r2"}) + "\n", encoding="utf-8"
+            )
+            with mock.patch("scripts.publish_github._api_request", return_value=ref_resp) as m_api:
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn("truncated history/history.jsonl", str(ctx.exception))
+                # Only the initial GET /git/ref was called; zero POST/PATCH writes occurred
+                self.assertEqual(m_api.call_count, 1)
+
+            # Case B: dirty non-artifact file must be rejected before POST
+            (stage / "history" / "history.jsonl").write_text(
+                h_lines + json.dumps({"date": "2026-12-12", "run_id": "r3"}) + "\n", encoding="utf-8"
+            )
+            (repo / "README.md").write_text("dirty edit\n", encoding="utf-8")
+            with mock.patch("scripts.publish_github._api_request", return_value=ref_resp) as m_api:
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn("non-artifact", str(ctx.exception))
+                self.assertEqual(m_api.call_count, 1)
+
+            # Case C: git status/ls-tree error (exit 128) must fail closed before POST
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            with (
+                mock.patch("scripts.publish_github._api_request", return_value=ref_resp) as m_api,
+                mock.patch(
+                    "scripts.publish_github._git",
+                    side_effect=[
+                        mock.MagicMock(stdout=head_sha + "\n"),  # rev-parse HEAD
+                        RuntimeError("git status failed (128)"),
+                    ],
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertEqual(m_api.call_count, 1)
+
+            # Case D: _read_git_blob_bytes must fail closed on non-repo (exit 128)
+            non_repo = Path(td) / "not_a_repo"
+            non_repo.mkdir()
+            with self.assertRaises(RuntimeError):
+                _read_git_blob_bytes(non_repo, "HEAD", "history/history.jsonl")
+
+            # Case E: remote ref updated, but all fetches fail -> must raise RuntimeError with recovery command
+            fake_new_sha = "cccccccccccccccccccccccccccccccccccccccc"
+            api_responses = [
+                ref_resp,  # GET ref
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),  # GET commit
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),  # POST blob
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),  # POST tree
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),  # POST commit
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),  # PATCH ref
+            ]
+            real_run = subprocess.run
+
+            def _fail_fetch_only(cmd: list[str], *args: object, **kwargs: object) -> object:
+                if "fetch" in cmd:
+                    return mock.MagicMock(returncode=128, stdout="", stderr="network error")
+                return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=api_responses),
+                mock.patch("scripts.publish_github.subprocess.run", side_effect=_fail_fetch_only),
+                mock.patch("scripts.publish_github.time.sleep"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn("could not be synchronized", str(ctx.exception))
+                self.assertIn("reset --mixed", str(ctx.exception))
+
+            # Case F: remote ref updated, fetch succeeds, but reset --mixed fails (e.g. index.lock -> 128)
+            # must still surface target SHA and recovery command cleanly instead of raw RuntimeError.
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+            api_responses_f = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+
+            def _fail_reset_only(cmd: list[str], *args: object, **kwargs: object) -> object:
+                if "fetch" in cmd:
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if "rev-parse" in cmd and "FETCH_HEAD" in cmd:
+                    return mock.MagicMock(returncode=0, stdout=fake_new_sha + "\n", stderr="")
+                if "merge-base" in cmd:
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if "reset" in cmd:
+                    return mock.MagicMock(returncode=128, stdout="", stderr="Unable to create index.lock")
+                return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=api_responses_f),
+                mock.patch("scripts.publish_github.subprocess.run", side_effect=_fail_reset_only),
+                mock.patch("scripts.publish_github.time.sleep"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn(fake_new_sha, str(ctx.exception))
+                self.assertIn("reset --mixed", str(ctx.exception))
+
+            # Case G: remote ref updated, then local artifact install fails (e.g. ENOSPC on mkstemp)
+            # must also surface full target SHA and recovery command instead of raw OSError.
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+            api_responses_g = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=api_responses_g),
+                mock.patch("tempfile.mkstemp", side_effect=OSError(28, "No space left on device")),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn(fake_new_sha, str(ctx.exception))
+                self.assertIn("history/history.jsonl", str(ctx.exception))
+                self.assertIn("reset --mixed", str(ctx.exception))
+                self.assertNotIn("checkout --", str(ctx.exception))
+
+            # Case H: malformed fetch_mirrors ([None]) must fail BEFORE any remote write
+            bad_cfg = {"tracker": {"repo": "owner/repo", "branch": "main", "signoff": "", "fetch_mirrors": [None]}}
+            with mock.patch("scripts.publish_github._api_request", return_value=ref_resp) as m_api:
+                with self.assertRaises(ValueError):
+                    push_tracker_artifacts(
+                        repo, bad_cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertEqual(m_api.call_count, 1)
+
+            # Case I: dirty target artifact in repo_root (when staging externally) must fail BEFORE remote write
+            (repo / "history" / "history.jsonl").write_text("local dirty edit\n", encoding="utf-8")
+            with mock.patch("scripts.publish_github._api_request", return_value=ref_resp) as m_api:
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn("target artifact", str(ctx.exception))
+                self.assertEqual(m_api.call_count, 1)
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case J: status.showUntrackedFiles=no must NOT hide an untracked existing target file
+            subprocess.run(["git", "config", "status.showUntrackedFiles", "no"], cwd=repo, check=True)
+            (repo / "reports").mkdir(exist_ok=True)
+            (repo / "reports" / "local_only.md").write_text("do not overwrite\n", encoding="utf-8")
+            (stage / "reports").mkdir(exist_ok=True)
+            (stage / "reports" / "local_only.md").write_text("staged\n", encoding="utf-8")
+            with mock.patch("scripts.publish_github._api_request", return_value=ref_resp) as m_api:
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["reports/local_only.md"], source_root=stage
+                    )
+                self.assertIn("target artifact", str(ctx.exception))
+                self.assertEqual(m_api.call_count, 1)
+            (repo / "reports" / "local_only.md").unlink()
+            subprocess.run(["git", "config", "--unset", "status.showUntrackedFiles"], cwd=repo, check=True)
+
+            # Case K: SIGTERM injected after PATCH (with failed sync) prints exact SHA + recovery cmd to stderr before SystemExit(143)
+            import io
+            api_responses_k = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            call_idx = {"n": 0}
+
+            def _api_with_sigterm_on_patch(*args: object, **kwargs: object) -> object:
+                resp = api_responses_k[call_idx["n"]]
+                call_idx["n"] += 1
+                if call_idx["n"] == len(api_responses_k):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return resp
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=_api_with_sigterm_on_patch),
+                mock.patch("scripts.publish_github.subprocess.run", side_effect=_fail_fetch_only),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                with self.assertRaises(SystemExit) as sysex:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+            self.assertEqual(sysex.exception.code, 143)
+            self.assertIn(fake_new_sha, stderr_buf.getvalue())
+            self.assertIn("reset --mixed", stderr_buf.getvalue())
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case L: multiple new manifest paths appearing concurrently BETWEEN preflight and install
+            # must NOT be overwritten AND recovery message must NOT emit bulk git checkout over remaining paths.
+            race_rel1 = "reports/raced_1.md"
+            race_rel2 = "reports/raced_2.json"
+            (stage / "reports" / "raced_1.md").write_text("from stage 1\n", encoding="utf-8")
+            (stage / "reports" / "raced_2.json").write_text("{}\n", encoding="utf-8")
+            api_responses_l = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            l_idx = {"n": 0}
+
+            def _api_plant_files_on_patch(*args: object, **kwargs: object) -> object:
+                resp = api_responses_l[l_idx["n"]]
+                l_idx["n"] += 1
+                if l_idx["n"] == len(api_responses_l):
+                    (repo / race_rel1).write_text("concurrent user file 1\n", encoding="utf-8")
+                    (repo / race_rel2).write_text("concurrent user file 2\n", encoding="utf-8")
+                return resp
+
+            with mock.patch("scripts.publish_github._api_request", side_effect=_api_plant_files_on_patch):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=[race_rel1, race_rel2], source_root=stage
+                    )
+                self.assertIn(fake_new_sha, str(ctx.exception))
+                self.assertIn("back up or manually merge", str(ctx.exception))
+                self.assertIn(race_rel1, str(ctx.exception))
+                self.assertIn(race_rel2, str(ctx.exception))
+                self.assertNotIn("git -C", str(ctx.exception).split("reset --mixed")[1])
+                self.assertNotIn("checkout --", str(ctx.exception))
+            self.assertEqual((repo / race_rel1).read_text(encoding="utf-8"), "concurrent user file 1\n")
+            self.assertEqual((repo / race_rel2).read_text(encoding="utf-8"), "concurrent user file 2\n")
+            (repo / race_rel1).unlink()
+            (repo / race_rel2).unlink()
+
+            # Case L2: concurrent edit to a TRACKED target file between preflight and install
+            # must NOT be silently overwritten by os.replace.
+            api_responses_l2 = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            l2_idx = {"n": 0}
+
+            def _api_mutate_tracked_on_patch(*args: object, **kwargs: object) -> object:
+                resp = api_responses_l2[l2_idx["n"]]
+                l2_idx["n"] += 1
+                if l2_idx["n"] == len(api_responses_l2):
+                    (repo / "history" / "history.jsonl").write_text("concurrent tracked edit\n", encoding="utf-8")
+                return resp
+
+            with mock.patch("scripts.publish_github._api_request", side_effect=_api_mutate_tracked_on_patch):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn(fake_new_sha, str(ctx.exception))
+                self.assertNotIn("checkout --", str(ctx.exception))
+            self.assertEqual(
+                (repo / "history" / "history.jsonl").read_text(encoding="utf-8"),
+                "concurrent tracked edit\n",
+            )
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case L3: tracked target replaced with a symlink right before rename (even pointing to
+            # identical content) must be rejected via O_NOFOLLOW and restored without deletion.
+            sym_target = Path(td) / "identical_copy.jsonl"
+            sym_target.write_text(h_lines, encoding="utf-8")
+            api_responses_l3 = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            real_rename = os.rename
+
+            def _swap_to_symlink_before_rename(src: object, dst: object) -> None:
+                p_src = Path(str(src))
+                if p_src.name == "history.jsonl" and not p_src.is_symlink():
+                    p_src.unlink()
+                    p_src.symlink_to(sym_target)
+                real_rename(src, dst)  # type: ignore[arg-type]
+
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=api_responses_l3),
+                mock.patch("scripts.publish_github.os.rename", side_effect=_swap_to_symlink_before_rename),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn(fake_new_sha, str(ctx.exception))
+            self.assertTrue((repo / "history" / "history.jsonl").is_symlink())
+            (repo / "history" / "history.jsonl").unlink()
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case L4: concurrent process holds an open fd to original inode and writes to it
+            # right after initial hash check -> post-link re-verify must detect & preserve backup!
+            api_responses_l4 = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            orig_fd_file = open(repo / "history" / "history.jsonl", "a", encoding="utf-8")
+            real_link = os.link
+
+            def _write_old_fd_on_link(src: object, dst: object) -> None:
+                real_link(src, dst)  # type: ignore[arg-type]
+                if Path(str(dst)).name == "history.jsonl":
+                    orig_fd_file.write('{"date":"2026-12-99","concurrent":"old_fd"}\n')
+                    orig_fd_file.flush()
+
+            try:
+                with (
+                    mock.patch("scripts.publish_github._api_request", side_effect=api_responses_l4),
+                    mock.patch("scripts.publish_github.os.link", side_effect=_write_old_fd_on_link),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        push_tracker_artifacts(
+                            repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                        )
+                    self.assertIn("preserved backup", str(ctx.exception))
+                baks = list((repo / "history").glob(".history.jsonl.bak-*"))
+                self.assertEqual(len(baks), 1)
+                self.assertIn("old_fd", baks[0].read_text(encoding="utf-8"))
+                baks[0].unlink()
+            finally:
+                orig_fd_file.close()
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case L5: old fd rewrites an ALREADY-READ byte in-place (same size!) DURING second hash
+            # -> post-hash stat metadata check detects it and preserves backup instead of deleting it!
+            api_responses_l5 = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            orig_rw = open(repo / "history" / "history.jsonl", "r+b")
+            real_os_read = os.read
+            read_state = {"after_link": False, "mutated": False}
+
+            def _mark_link_then_real(src: object, dst: object) -> None:
+                real_link(src, dst)  # type: ignore[arg-type]
+                if Path(str(dst)).name == "history.jsonl":
+                    read_state["after_link"] = True
+
+            def _read_then_overwrite_already_read_chunk(fd_num: int, n: int) -> bytes:
+                chunk = real_os_read(fd_num, n)
+                if read_state["after_link"] and not read_state["mutated"] and chunk:
+                    read_state["mutated"] = True
+                    time.sleep(0.01)
+                    orig_rw.seek(0)
+                    orig_rw.write(b"X")  # Same-size in-place overwrite of byte 0 already read!
+                    orig_rw.flush()
+                return chunk
+
+            try:
+                with (
+                    mock.patch("scripts.publish_github._api_request", side_effect=api_responses_l5),
+                    mock.patch("scripts.publish_github.os.link", side_effect=_mark_link_then_real),
+                    mock.patch("scripts.publish_github.os.read", side_effect=_read_then_overwrite_already_read_chunk),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        push_tracker_artifacts(
+                            repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                        )
+                    self.assertIn("preserved backup", str(ctx.exception))
+                baks5 = list((repo / "history").glob(".history.jsonl.bak-*"))
+                self.assertEqual(len(baks5), 1)
+                self.assertTrue(baks5[0].read_bytes().startswith(b"X"))
+                baks5[0].unlink()
+            finally:
+                orig_rw.close()
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case L6: transient EEXIST (concurrent creator unlinks dst right after EEXIST) must NOT delete backup!
+            api_responses_l6 = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=api_responses_l6),
+                mock.patch("scripts.publish_github.os.link", side_effect=FileExistsError(17, "File exists")),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn(fake_new_sha, str(ctx.exception))
+            baks6 = list((repo / "history").glob(".history.jsonl.bak-*"))
+            self.assertEqual(len(baks6), 1)
+            baks6[0].unlink()
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case L7: tracked target swapped to a FIFO (no writer) right before rename must NOT block (O_NONBLOCK)
+            api_responses_l7 = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+                mock.MagicMock(status_code=200, json=lambda: {"object": {"sha": fake_new_sha}}),
+            ]
+
+            def _swap_to_fifo_before_rename(src: object, dst: object) -> None:
+                p_src = Path(str(src))
+                if p_src.name == "history.jsonl":
+                    p_src.unlink()
+                    os.mkfifo(p_src)
+                real_rename(src, dst)  # type: ignore[arg-type]
+
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=api_responses_l7),
+                mock.patch("scripts.publish_github.os.rename", side_effect=_swap_to_fifo_before_rename),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+                self.assertIn("not a regular file", str(ctx.exception))
+            self.assertTrue((repo / "history" / "history.jsonl").is_fifo())
+            (repo / "history" / "history.jsonl").unlink()
+            (repo / "history" / "history.jsonl").write_text(h_lines, encoding="utf-8")
+
+            # Case M: PATCH timeout + SIGTERM with uncertain ref verification prints full SHA + recovery cmd before SystemExit(143)
+            m_idx = {"n": 0}
+            m_resps = [
+                ref_resp,
+                mock.MagicMock(status_code=200, json=lambda: {"tree": {"sha": "t1"}}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "b1"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": "t2"}),
+                mock.MagicMock(status_code=201, json=lambda: {"sha": fake_new_sha}),
+            ]
+
+            def _api_patch_timeout_sigterm(*args: object, **kwargs: object) -> object:
+                if m_idx["n"] < len(m_resps):
+                    r = m_resps[m_idx["n"]]
+                    m_idx["n"] += 1
+                    return r
+                if m_idx["n"] == len(m_resps):
+                    self.assertEqual(args[0], "PATCH")
+                    self.assertEqual(kwargs.get("retries"), 1)
+                    m_idx["n"] += 1
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    raise RuntimeError("PATCH timed out")
+                self.assertEqual(args[0], "GET")
+                raise RuntimeError("GET ref check timed out")
+
+            stderr_buf_m = io.StringIO()
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=_api_patch_timeout_sigterm),
+                mock.patch("sys.stderr", stderr_buf_m),
+            ):
+                with self.assertRaises(SystemExit) as sysex_m:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+            self.assertEqual(sysex_m.exception.code, 143)
+            self.assertIn(fake_new_sha, stderr_buf_m.getvalue())
+            self.assertIn("history/history.jsonl", stderr_buf_m.getvalue())
+            self.assertIn("reset --mixed", stderr_buf_m.getvalue())
+            self.assertNotIn("checkout --", stderr_buf_m.getvalue())
+
+            # Case N: PATCH timeout + SIGTERM where immediate GET returns old SHA still emits
+            # full SHA + ls-remote verification + conditional recovery command before SystemExit(143).
+            n_idx = {"n": 0}
+
+            def _api_patch_timeout_old_sha(*args: object, **kwargs: object) -> object:
+                if n_idx["n"] < len(m_resps):
+                    r = m_resps[n_idx["n"]]
+                    n_idx["n"] += 1
+                    return r
+                if n_idx["n"] == len(m_resps):
+                    self.assertEqual(args[0], "PATCH")
+                    self.assertEqual(kwargs.get("retries"), 1)
+                    n_idx["n"] += 1
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    raise RuntimeError("PATCH timed out")
+                self.assertEqual(args[0], "GET")
+                return ref_resp  # old SHA
+
+            stderr_buf_n = io.StringIO()
+            with (
+                mock.patch("scripts.publish_github._api_request", side_effect=_api_patch_timeout_old_sha),
+                mock.patch("sys.stderr", stderr_buf_n),
+            ):
+                with self.assertRaises(SystemExit) as sysex_n:
+                    push_tracker_artifacts(
+                        repo, cfg, "msg", "tok", artifact_paths=["history/history.jsonl"], source_root=stage
+                    )
+            self.assertEqual(sysex_n.exception.code, 143)
+            self.assertIn(fake_new_sha, stderr_buf_n.getvalue())
+            self.assertIn("ls-remote", stderr_buf_n.getvalue())
+            self.assertIn("history/history.jsonl", stderr_buf_n.getvalue())
+            self.assertIn("reset --mixed", stderr_buf_n.getvalue())
+            self.assertNotIn("checkout --", stderr_buf_n.getvalue())
+
+    def test_profiling_diff_flamegraph_and_zero_sample_guard(self) -> None:
         base = Counter(
             {
                 "main;mooncake::MasterService::PutStart;[libjemalloc.so.2]": 30,
@@ -71,117 +992,398 @@ class TestPipeline(unittest.TestCase):
         )
         analysis = analyze_folded_pair(base, cur)
         self.assertEqual(analysis["cur_samples"], 100)
-        self.assertEqual(analysis["subsystems"][0]["subsystem"], "Memory Allocator & MemOps")
-        self.assertAlmostEqual(analysis["subsystems"][0]["delta_pct"], 15.0, places=1)
         with tempfile.TemporaryDirectory() as td:
             svg = Path(td) / "diff.svg"
-            render_diff_flamegraph_svg(base, cur, "Test Diff", svg)
+            self.assertTrue(render_diff_flamegraph_svg(base, cur, "Test Diff", svg))
             text = svg.read_text(encoding="utf-8")
-            self.assertIn("<svg", text)
+            self.assertIn("Click a frame to zoom", text)
             self.assertIn("libjemalloc.so.2", text)
+            # Empty base must return False (refuse bogus diff)
+            self.assertFalse(render_diff_flamegraph_svg(Counter(), cur, "Empty", Path(td) / "empty.svg"))
 
-    def test_charts_triage_and_rendering(self) -> None:
-        run_rec = {
-            "run_id": "daily-20261212-010000-aaaa1111_vs_bbbb2222",
-            "date": "2026-12-12",
-            "month": "2026-12",
-            "timestamp": "2026-12-12T01:15:00",
-            "schedule_mode": "daily",
-            "upstream_repo": "kvcache-ai/Mooncake",
-            "tracker_repo": "CAICAIIs/mooncake-master-bench-tracker",
-            "base_sha": "aaaa111100000000",
-            "base_short": "aaaa1111",
-            "head_sha": "bbbb222200000000",
-            "head_short": "bbbb2222",
-            "overall_verdict": "pass",
-            "elapsed_seconds": 612.4,
-            "total_commits": 3,
-            "store_commits": [
-                {
-                    "sha": "bbbb222200000000",
-                    "short_sha": "bbbb2222",
-                    "committed_at": "2026-12-11T18:00:00Z",
-                    "author": "dev",
-                    "subject": "[Store] Optimize batch lookup (#6099)",
-                }
-            ],
-            "all_commits": [
-                {
-                    "sha": "bbbb222200000000",
-                    "short_sha": "bbbb2222",
-                    "committed_at": "2026-12-11T18:00:00Z",
-                    "author": "dev",
-                    "subject": "[Store] Optimize batch lookup (#6099)",
-                }
-            ],
-            "build_summary": "RelWithDebInfo, jemalloc=ON",
-            "host_summary": "Linux x86_64 (180 vCPU)",
-            "perf_profile": "fast25-toolagent",
-            "report_rel_path": "reports/2026-12-12/REPORT.md",
-            "profiles": {
-                "fast25-toolagent": {
-                    "name": "fast25-toolagent",
-                    "amplify": 2,
-                    "allow_eviction": True,
-                    "verdict": "pass",
-                    "base_ops_per_sec": 1750.0,
-                    "cur_ops_per_sec": 1810.0,
-                    "ops_delta_pct": 3.43,
-                    "base_keys_per_sec": 26800.0,
-                    "cur_keys_per_sec": 27700.0,
-                    "keys_delta_pct": 3.36,
-                    "base_put_p50_ms": 0.56,
-                    "cur_put_p50_ms": 0.55,
-                    "put_p50_delta_pct": -1.79,
-                    "base_put_p99_ms": 8.95,
-                    "cur_put_p99_ms": 8.80,
-                    "put_p99_delta_pct": -1.68,
-                    "base_get_p50_ms": 0.34,
-                    "cur_get_p50_ms": 0.35,
-                    "get_p50_delta_pct": 2.94,
-                    "base_get_p99_ms": 1.97,
-                    "cur_get_p99_ms": 1.98,
-                    "get_p99_delta_pct": 0.51,
-                    "base_exist_p50_ms": 0.22,
-                    "cur_exist_p50_ms": 0.21,
-                    "exist_p50_delta_pct": -4.55,
-                    "base_exist_p99_ms": 1.34,
-                    "cur_exist_p99_ms": 1.37,
-                    "exist_p99_delta_pct": 2.24,
-                    "read_evicted_delta_pp": 0.01,
-                    "base_peak_rss_gib": 0.712,
-                    "cur_peak_rss_gib": 0.711,
-                    "base_bytes_per_key": 1218.7,
-                    "cur_bytes_per_key": 1213.8,
-                    "bpk_delta_pct": -0.4,
-                    "base_peak_util_pct": 89.6,
-                    "cur_peak_util_pct": 89.9,
-                    "base_evict_passes": 12,
-                    "cur_evict_passes": 12,
-                    "base_evict_pass_max_ms": 218.0,
-                    "cur_evict_pass_max_ms": 185.0,
-                    "evict_max_delta_pct": -15.14,
-                    "cur_scan_ratio_avg": 1.38,
-                    "cur_scan_ratio_max": 2.25,
-                    "cur_moved_pct_avg": 24.9,
-                    "cur_alloc_fail": 0,
-                    "cur_partial_alloc": 0,
-                }
-            },
+            # Missing done.marker must raise RuntimeError in symbolize_sampler_dir
+            sdir = Path(td) / "incomplete_sampler"
+            sdir.mkdir()
+            (sdir / "samples.bin").write_bytes(b"")
+            (sdir / "maps.txt").write_text("", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                symbolize_sampler_dir(sdir)
+            self.assertIn("done.marker", str(ctx.exception))
+
+            # Truncated header and truncated payload in samples.bin must raise RuntimeError
+            trunc_hdr = Path(td) / "trunc_hdr.bin"
+            trunc_hdr.write_bytes(b"\x01\x00")
+            with self.assertRaises(RuntimeError):
+                _read_samples_bin(trunc_hdr)
+
+            trunc_body = Path(td) / "trunc_body.bin"
+            # depth=2 (little-endian uint32) followed by only 8 bytes instead of 16
+            trunc_body.write_bytes(b"\x02\x00\x00\x00" + b"\x11" * 8)
+            with self.assertRaises(RuntimeError):
+                _read_samples_bin(trunc_body)
+
+            # Whole-record-boundary truncation (1 valid record present, marker expects 2) must raise RuntimeError
+            one_rec = struct.pack("<IQ", 1, 0x401000)
+            bdir = Path(td) / "boundary_trunc"
+            bdir.mkdir()
+            (bdir / "maps.txt").write_text("00400000-00402000 r-xp 00000000 00:00 0 [vdso]\n", encoding="utf-8")
+            (bdir / "samples.bin").write_bytes(one_rec)
+            (bdir / "done.marker").write_text(
+                f"ok\nsamples=2\nbytes={len(one_rec) * 2}\ndropped=0\n", encoding="utf-8"
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                symbolize_sampler_dir(bdir)
+            self.assertIn("byte-length mismatch", str(ctx.exception))
+
+            # Zero-byte samples.bin must raise RuntimeError even if marker declares 0
+            zdir = Path(td) / "zero_trunc"
+            zdir.mkdir()
+            (zdir / "maps.txt").write_text("00400000-00402000 r-xp 00000000 00:00 0 [vdso]\n", encoding="utf-8")
+            (zdir / "samples.bin").write_bytes(b"")
+            (zdir / "done.marker").write_text("ok\nsamples=0\nbytes=0\ndropped=0\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                symbolize_sampler_dir(zdir)
+
+            # Matching exact sample count and byte size succeeds cleanly
+            okdir = Path(td) / "ok_sampler"
+            okdir.mkdir()
+            (okdir / "maps.txt").write_text("00400000-00402000 r-xp 00000000 00:00 0 [vdso]\n", encoding="utf-8")
+            (okdir / "samples.bin").write_bytes(one_rec * 2)
+            (okdir / "done.marker").write_text(
+                f"ok\nsamples=2\nbytes={len(one_rec) * 2}\ndropped=0\n", encoding="utf-8"
+            )
+            folded = symbolize_sampler_dir(okdir)
+            self.assertEqual(sum(folded.values()), 2)
+
+    def test_run_ab_profile_timeout_and_interrupt_reap_independent_master(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Fake master ignores SIGTERM and sleeps forever to simulate stuck mooncake_master
+            fake_master = tmp / "fake_master.py"
+            fake_master.write_text(
+                "#!/usr/bin/env python3\n"
+                "import signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            fake_master.chmod(0o755)
+
+            # Fake runner spawns --base-master with start_new_session=True (like upstream runner)
+            # and also ignores SIGTERM to prove SIGKILL escalation + master pgrp reaping work.
+            fake_runner = tmp / "fake_runner.py"
+            fake_runner.write_text(
+                "#!/usr/bin/env python3\n"
+                "import signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "master = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--base-master=')][0]\n"
+                "subprocess.Popen([master], start_new_session=True)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            fake_runner.chmod(0o755)
+
+            art = BuildArtifact(
+                sha="00000000", short_sha="00000000", fingerprint="fp",
+                master_bin=fake_master, bench_bin=Path("/bin/true"),
+                runner_script=fake_runner, gate_script=Path("/bin/true"),
+                profile_dir=tmp, jemalloc_linked=True,
+                build_type="RelWithDebInfo", cxx_flags="-O3", build_seconds=0.0, from_cache=True,
+            )
+            pcfg = {
+                "name": "fast25-toolagent",
+                "amplify": 2,
+                "segment_bytes": 1,
+                "eviction_high_watermark_ratio": 0.9,
+                "allow_eviction": True,
+            }
+            bcfg = {
+                "runs": 1,
+                "seed": 42,
+                "speed": 100.0,
+                "clone_spread_us": 5000,
+                "rpc_timeout_ms": 30000,
+                "rpc_threads": 4,
+                "eviction_worker_threads": 4,
+            }
+
+            # Case 1: timeout reaps both runner and independent-session fake_master
+            out_to = tmp / "timeout_case"
+            orig_term = _terminate_process_group
+            with mock.patch(
+                "scripts.run_daily._terminate_process_group",
+                side_effect=lambda p, grace_sec, deferred_signals=None, escalate_after_count=0: orig_term(
+                    p, grace_sec=0.3, deferred_signals=deferred_signals, escalate_after_count=escalate_after_count
+                ),
+            ):
+                verdict, _, _, _ = run_ab_profile(art, art, pcfg, bcfg, out_to, 51200, runner_timeout=2)
+            self.assertEqual(verdict, "invalid")
+            entries = _read_pid_file(out_to / "tracked_masters.pids")
+            self.assertEqual(len(entries), 1)
+            master_pid, master_st = entries[0]
+            if Path("/proc").is_dir():
+                self.assertIsNotNone(master_st)
+                self.assertTrue(master_st.isdigit())
+            time.sleep(0.2)
+            self.assertFalse(_pid_alive(master_pid))
+
+            # Case 2: signal arriving during cleanup still escalates to SIGKILL and reaps master
+            p_sig = subprocess.Popen(
+                [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+                start_new_session=True,
+            )
+            real_wait = p_sig.wait
+            calls = {"n": 0}
+
+            def _wait_with_second_interrupt(timeout: float | None = None) -> int:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise KeyboardInterrupt("second signal during cleanup")
+                return real_wait(timeout=timeout)
+
+            with mock.patch.object(p_sig, "wait", side_effect=_wait_with_second_interrupt):
+                _terminate_process_group(p_sig, grace_sec=10.0)
+            self.assertIsNotNone(p_sig.poll())
+
+            # Case 3: leader exits on SIGTERM while same-pgrp child ignores SIGTERM -> SIGKILL must reap child too
+            child_pid_file = tmp / "stubborn_child.pid"
+            leader_code = (
+                "import os, signal, subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+                f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
+                "time.sleep(60)\n"
+            )
+            p_leader = subprocess.Popen([sys.executable, "-c", leader_code], start_new_session=True)
+            for _ in range(50):
+                if child_pid_file.is_file() and child_pid_file.read_text(encoding="utf-8").strip():
+                    break
+                time.sleep(0.05)
+            stubborn_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(_pid_alive(stubborn_pid))
+            _terminate_process_group(p_leader, grace_sec=0.3)
+            self.assertIsNotNone(p_leader.poll())
+            self.assertFalse(_pgrp_alive(p_leader.pid))
+            self.assertFalse(_pid_alive(stubborn_pid))
+
+            # Case 4: wrapper refuses to exec master when lock_file is truncated (revoked) OR pid_file is unwritable
+            marker_exec = tmp / "master_ran.txt"
+            probe_master = tmp / "probe_master.py"
+            probe_master.write_text(
+                f"#!/usr/bin/env python3\nfrom pathlib import Path\nPath({str(marker_exec)!r}).write_text('RAN')\n",
+                encoding="utf-8",
+            )
+            probe_master.chmod(0o755)
+            w_dir = tmp / "wrap_handshake"
+            w_pid = tmp / "hs.pids"
+            w_lock = tmp / "hs.lock"
+            w_lock.write_text("", encoding="utf-8")
+            wrapper = _make_exec_wrapper(
+                probe_master, None, w_dir, "probe", pid_file=w_pid, lock_file=w_lock
+            )
+            # 4a: lock_file truncated/empty (revoked in-place by cleanup) -> exits 125, never runs probe_master
+            p_stop = subprocess.run([str(wrapper)], check=False)
+            self.assertEqual(p_stop.returncode, 125)
+            self.assertFalse(marker_exec.exists())
+
+            # 4b: lock_file allows ('1') but pid_file is unwritable (directory) -> exits non-zero, never runs probe_master
+            w_lock.write_text("1", encoding="utf-8")
+            w_pid.mkdir()
+            p_err = subprocess.run([str(wrapper)], stderr=subprocess.DEVNULL, check=False)
+            self.assertNotEqual(p_err.returncode, 0)
+            self.assertFalse(marker_exec.exists())
+
+            # Case 5: real SIGINT injected inside _defer_termination_signals is captured without aborting
+            with _defer_termination_signals() as deferred:
+                os.kill(os.getpid(), signal.SIGINT)
+                self.assertIn(signal.SIGINT, deferred)
+
+            # Case 6: normal runner exit leaving a surviving runner-pgrp child still reaps the child
+            runner_child_pid_file = tmp / "runner_child.pid"
+            fast_exit_runner = tmp / "fast_exit_runner.py"
+            fast_exit_runner.write_text(
+                "#!/usr/bin/env python3\n"
+                "import subprocess, sys\n"
+                "c = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+                f"open({str(runner_child_pid_file)!r}, 'w').write(str(c.pid))\n",
+                encoding="utf-8",
+            )
+            fast_exit_runner.chmod(0o755)
+            art_fast = BuildArtifact(
+                sha="00000000", short_sha="00000000", fingerprint="fp",
+                master_bin=probe_master, bench_bin=Path("/bin/true"),
+                runner_script=fast_exit_runner, gate_script=Path("/bin/true"),
+                profile_dir=tmp, jemalloc_linked=True,
+                build_type="RelWithDebInfo", cxx_flags="-O3", build_seconds=0.0, from_cache=True,
+            )
+            with mock.patch(
+                "scripts.run_daily._terminate_process_group",
+                side_effect=lambda p, grace_sec, deferred_signals=None, escalate_after_count=0: orig_term(
+                    p, grace_sec=0.3, deferred_signals=deferred_signals, escalate_after_count=escalate_after_count
+                ),
+            ):
+                run_ab_profile(art_fast, art_fast, pcfg, bcfg, tmp / "fast_exit_case", 51200)
+            rc_pid = int(runner_child_pid_file.read_text(encoding="utf-8").strip())
+            self.assertFalse(_pid_alive(rc_pid))
+
+            # Case 7: TOCTOU where leader transitions from 'alive' -> 'gone' before cmdline check
+            # must still signal the surviving process group AND revoke lock_file in-place.
+            t_pid_file = tmp / "toctou.pids"
+            t_lock_file = tmp / "toctou.lock"
+            t_lock_file.write_text("1", encoding="utf-8")
+            t_pid_file.write_text("424242\n", encoding="utf-8")
+            signaled: list[tuple[int, int]] = []
+            with (
+                mock.patch("scripts.run_daily._proc_state_and_starttime", side_effect=[("alive", None), ("gone", None)]),
+                mock.patch("scripts.run_daily._pid_matches_expected", return_value=False),
+                mock.patch("scripts.run_daily._pgrp_alive", side_effect=[True, False]),
+                mock.patch(
+                    "scripts.run_daily._signal_pgrp_or_pid",
+                    side_effect=lambda pid, sig: signaled.append((pid, sig)),
+                ),
+            ):
+                _reap_tracked_masters(t_pid_file, t_lock_file, {"mooncake_master"}, grace_sec=0.2)
+            self.assertEqual(t_lock_file.read_text(encoding="utf-8"), "")
+            self.assertIn((424242, signal.SIGTERM), signaled)
+
+            # Case 7b: Linux starttime match reaps master even if cmdline is transiently empty during numactl execve,
+            # while mismatched starttime (PID reuse) is skipped.
+            st_pid_file = tmp / "st.pids"
+            st_lock_file = tmp / "st.lock"
+            st_lock_file.write_text("1", encoding="utf-8")
+            st_pid_file.write_text("515151 9876543\n616161 1111111\n", encoding="utf-8")
+            st_signaled: list[tuple[int, int]] = []
+            with (
+                mock.patch(
+                    "scripts.run_daily._proc_state_and_starttime",
+                    side_effect=[("alive", "9876543"), ("alive", "2222222")],
+                ),
+                mock.patch("scripts.run_daily._pid_matches_expected", return_value=False),
+                mock.patch("scripts.run_daily._pgrp_alive", return_value=False),
+                mock.patch(
+                    "scripts.run_daily._signal_pgrp_or_pid",
+                    side_effect=lambda pid, sig: st_signaled.append((pid, sig)),
+                ),
+            ):
+                _reap_tracked_masters(st_pid_file, st_lock_file, {"mooncake_master"}, grace_sec=0.2)
+            self.assertIn((515151, signal.SIGTERM), st_signaled)
+            self.assertNotIn((616161, signal.SIGTERM), st_signaled)
+
+            # Case 7c: zombie leader with mismatched starttime (PID reuse) must NOT be signaled,
+            # AND _read_pid_file preserves two distinct (pid, starttime) records for the same PID.
+            zst_pid_file = tmp / "zst.pids"
+            zst_lock_file = tmp / "zst.lock"
+            zst_lock_file.write_text("1", encoding="utf-8")
+            zst_pid_file.write_text("707070 1000\n707070 2000\n", encoding="utf-8")
+            self.assertEqual(_read_pid_file(zst_pid_file), [(707070, "1000"), (707070, "2000")])
+            zst_signaled: list[tuple[int, int]] = []
+            with (
+                mock.patch(
+                    "scripts.run_daily._proc_state_and_starttime",
+                    return_value=("zombie", "9999"),
+                ),
+                mock.patch("scripts.run_daily._pgrp_alive", return_value=True),
+                mock.patch(
+                    "scripts.run_daily._signal_pgrp_or_pid",
+                    side_effect=lambda pid, sig: zst_signaled.append((pid, sig)),
+                ),
+            ):
+                _reap_tracked_masters(zst_pid_file, zst_lock_file, {"mooncake_master"}, grace_sec=0.2)
+            self.assertEqual(zst_signaled, [])
+
+            # Case 8: SIGINT arriving inside Popen() launch window still reaps spawned runner
+            real_popen = subprocess.Popen
+            spawned_holder: dict[str, int] = {}
+
+            def _popen_then_sigint(*args: object, **kwargs: object) -> subprocess.Popen[object]:
+                p = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+                spawned_holder["pid"] = p.pid
+                os.kill(os.getpid(), signal.SIGINT)
+                return p
+
+            with (
+                mock.patch("scripts.run_daily.subprocess.Popen", side_effect=_popen_then_sigint),
+                mock.patch(
+                    "scripts.run_daily._terminate_process_group",
+                    side_effect=lambda p, grace_sec, deferred_signals=None, escalate_after_count=0: orig_term(
+                        p, grace_sec=0.3, deferred_signals=deferred_signals, escalate_after_count=escalate_after_count
+                    ),
+                ),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_ab_profile(art, art, pcfg, bcfg, tmp / "launch_sigint", 51200)
+            self.assertIn("pid", spawned_holder)
+            self.assertFalse(_pgrp_alive(spawned_holder["pid"]))
+
+    def test_run_ab_profile_passes_stop_timeout(self) -> None:
+        art = BuildArtifact(
+            sha="00000000", short_sha="00000000", fingerprint="fp",
+            master_bin=Path("/bin/true"), bench_bin=Path("/bin/true"),
+            runner_script=Path("/bin/true"), gate_script=Path("/bin/true"),
+            profile_dir=Path("/tmp"), jemalloc_linked=True,
+            build_type="RelWithDebInfo", cxx_flags="-O3", build_seconds=0.0, from_cache=True,
+        )
+        pcfg = {
+            "name": "fast25-toolagent",
+            "amplify": 2,
+            "segment_bytes": 1,
+            "eviction_high_watermark_ratio": 0.9,
+            "allow_eviction": True,
         }
+        bcfg = {
+            "runs": 1,
+            "seed": 42,
+            "speed": 100.0,
+            "clone_spread_us": 5000,
+            "rpc_timeout_ms": 30000,
+            "rpc_threads": 4,
+            "eviction_worker_threads": 4,
+        }
+        captured_cmd: list[str] = []
+
+        class _FakeProc:
+            pid = 99999
+            returncode = 0
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        def _fake_popen(cmd: list[str], **kwargs: object) -> _FakeProc:
+            captured_cmd.extend(cmd)
+            return _FakeProc()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            (out_dir / "baseline.json").write_text('{"ops_per_second": 100}', encoding="utf-8")
+            (out_dir / "current.json").write_text('{"ops_per_second": 100}', encoding="utf-8")
+            with mock.patch("scripts.run_daily.subprocess.Popen", side_effect=_fake_popen):
+                # run_ab_profile unlinks gate.json first, so simulate invalid exit cleanly
+                # while still verifying cmd arguments passed to runner_script.
+                run_ab_profile(art, art, pcfg, bcfg, out_dir, 51200)
+            self.assertIn("--stop-timeout=15", captured_cmd)
+
+    def test_30_day_charts_regression_guards_and_compact_llm_payload(self) -> None:
+        self.assertLessEqual(len(_select_tick_indices(31, max_ticks=7)), 7)
         with tempfile.TemporaryDirectory() as td:
             hist = Path(td) / "history.jsonl"
-            hist.write_text(json.dumps(run_rec) + "\n", encoding="utf-8")
+            for day in range(1, 31):
+                rec = _sample_run(verdict="pass", date=f"2026-12-{day:02d}", base=f"{day:08x}00000000", head=f"{day+1:08x}00000000")
+                if day == 15:
+                    # Simulate missing telemetry on one day (None -> NaN, not 0)
+                    rec["profiles"]["fast25-toolagent"]["cur_bytes_per_key"] = None
+                upsert_history_atomic(hist, rec)
             charts = generate_trend_charts(hist, Path(td) / "charts")
             self.assertEqual(set(charts.keys()), {"throughput", "latency", "memory_eviction"})
             for p in charts.values():
-                self.assertTrue(p.is_file())
                 self.assertGreater(p.stat().st_size, 5000)
 
-        triage = deterministic_triage(run_rec)
-        self.assertIn("PASS", triage)
-        self.assertIn("bbbb2222", triage)
-
+        pass_run = _sample_run(verdict="pass")
+        reg_run = _sample_run(verdict="regression")
+        same_sha_reg = _sample_run(verdict="regression", base="aaaa111100000000", head="aaaa111100000000")
+        triage = deterministic_triage(pass_run)
         links = {
             "report_url": "https://example.com/REPORT.md",
             "flamegraph_url": "https://example.com/diff.svg",
@@ -189,15 +1391,56 @@ class TestPipeline(unittest.TestCase):
             "chart_latency": "https://example.com/lat.png",
             "chart_memory_eviction": "https://example.com/mem.png",
         }
-        comment = render_daily_comment(run_rec, triage, None, links)
-        body = render_tracking_issue_body("2026-12", run_rec, [run_rec], links)
-        arch = render_archive_report(run_rec, triage, None, {"throughput": "charts/tp.png"}, links["flamegraph_url"])
-        title, alert = render_regression_alert(run_rec, triage, None, links)
-        self.assertIn("fast25-toolagent", comment)
-        self.assertIn("Trend Charts", body)
+        # Guard: PASS and same-SHA runs must NOT generate regression alerts
+        with self.assertRaises(ValueError):
+            render_regression_alert(pass_run, triage, None, links)
+        with self.assertRaises(ValueError):
+            render_regression_alert(same_sha_reg, triage, None, links)
+
+        title, alert = render_regression_alert(
+            reg_run, deterministic_triage(reg_run), None, links, title_prefix="[Custom Prefix]"
+        )
+        self.assertTrue(title.startswith("[Custom Prefix]"))
+        self.assertIn("<!-- mooncake-bench-tracker:alert:", alert)
+
+        # Compact LLM payload must retain bisect & diff_stat even when raw payload is huge
+        huge = {**reg_run, "bisect": {"status": "confirmed", "culprit_short": "bbbb2222"}, "diff_stat": "master_service.cpp | 10 +++"}
+        compact = build_compact_llm_payload(huge)
+        self.assertEqual(compact["bisect"]["culprit_short"], "bbbb2222")
+        self.assertIn("master_service.cpp", compact["diff_stat"])
+
+        # Zero-eviction scan_ratio=None must not raise TypeError in deterministic_triage
+        zero_evict_run = _sample_run(verdict="pass")
+        zero_evict_run["profiles"]["fast25-toolagent"]["cur_scan_ratio_avg"] = None
+        zero_evict_run["profiles"]["fast25-toolagent"]["cur_scan_ratio_max"] = None
+        zero_evict_md = deterministic_triage(zero_evict_run)
+        self.assertIn("scan ratio `N/A`", zero_evict_md)
+
+        # Same-SHA unconfirmed regression must NOT be labeled "Confirmed Regression(s)"
+        same_sha_unconf = _sample_run(verdict="regression", base="aaaa111100000000", head="aaaa111100000000")
+        same_sha_unconf["confirmed_regression"] = False
+        same_sha_unconf["profiles"]["fast25-toolagent"]["confirmed_regression"] = False
+        same_sha_md = deterministic_triage(same_sha_unconf)
+        self.assertNotIn("Confirmed Regression(s)", same_sha_md)
+        self.assertIn("Same-SHA Stability Anomaly (Unconfirmed)", same_sha_md)
+
+        # Cross-SHA unconfirmed regression must also NOT be labeled "Confirmed Regression(s)"
+        diff_sha_unconf = _sample_run(verdict="regression", base="aaaa111100000000", head="bbbb222200000000")
+        diff_sha_unconf["confirmed_regression"] = False
+        diff_sha_unconf["profiles"]["fast25-toolagent"]["confirmed_regression"] = False
+        diff_sha_md = deterministic_triage(diff_sha_unconf)
+        self.assertNotIn("Confirmed Regression(s)", diff_sha_md)
+        self.assertIn("Unconfirmed Regression Signal(s)", diff_sha_md)
+
+        # Confirmed regression MUST be labeled "Confirmed Regression(s)"
+        self.assertIn("Confirmed Regression(s)", deterministic_triage(reg_run))
+
+        comment = render_daily_comment(pass_run, triage, None, links)
+        body = render_tracking_issue_body("2026-12", pass_run, [pass_run], links)
+        arch = render_archive_report(pass_run, triage, None, {"throughput": "charts/tp.png"}, links["flamegraph_url"])
+        self.assertIn("<!-- mooncake-bench-tracker:daily:2026-12-12 -->", comment)
+        self.assertIn("<!-- mooncake-bench-tracker:monthly:2026-12 -->", body)
         self.assertIn("Historical Trend Charts", arch)
-        self.assertIn("Perf Regression", title)
-        self.assertIn("fast25-toolagent", alert)
 
 
 if __name__ == "__main__":

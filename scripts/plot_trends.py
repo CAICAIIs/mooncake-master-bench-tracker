@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Render publication-grade English trend charts (Throughput, Latency, Memory &
-Eviction) from history/history.jsonl with zero legend overlap, accurate commit
-dates, endpoint annotations, and clean typography.
+Eviction) from history/history.jsonl with zero legend overlap, NaN handling for
+missing data, non-overlapping 30-day sparse X-axis ticks, and endpoint labels.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -33,78 +34,90 @@ def load_history(history_path: Path, max_points: int = 30) -> list[dict[str, Any
     if not history_path.is_file():
         return []
     rows = []
-    for line in history_path.read_text(encoding="utf-8").splitlines():
+    for idx, line in enumerate(
+        history_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
         line = line.strip()
         if not line:
             continue
         try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except json.JSONDecodeError as exc:
+            print(
+                f"[history] warning: skipping malformed JSONL line {idx} in {history_path}: {exc}",
+                flush=True,
+            )
     return rows[-max_points:]
 
 
+def _as_float(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        return float("nan")
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else float("nan")
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _extract_side(p: dict[str, Any], prefix: str) -> dict[str, float]:
+    return {
+        "ops_per_sec": _as_float(p.get(f"{prefix}_ops_per_sec")),
+        "keys_per_sec": _as_float(p.get(f"{prefix}_keys_per_sec")),
+        "put_p50_ms": _as_float(p.get(f"{prefix}_put_p50_ms")),
+        "put_p99_ms": _as_float(p.get(f"{prefix}_put_p99_ms")),
+        "get_p99_ms": _as_float(p.get(f"{prefix}_get_p99_ms")),
+        "exist_p99_ms": _as_float(p.get(f"{prefix}_exist_p99_ms")),
+        "bytes_per_key": _as_float(p.get(f"{prefix}_bytes_per_key")),
+        "peak_rss_gib": _as_float(p.get(f"{prefix}_peak_rss_gib")),
+        "peak_util_pct": _as_float(p.get(f"{prefix}_peak_util_pct")),
+        "evict_pass_max_ms": _as_float(p.get(f"{prefix}_evict_pass_max_ms")),
+    }
+
+
 def _build_series_points(history: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:
-    """If only one run exists in history, expand it into [base, current] using
-    each commit's actual date so Day 1 already displays an accurate A/B chart.
+    """Always anchor on the first record's base point + every run's head point
+    so Day 1 -> Day 30 shares a consistent timeline without dropping Day 1 base.
     """
     if not history:
         return [], []
 
-    if len(history) == 1:
-        r = history[0]
-        base_date = r.get("base_date") or r["date"]
-        head_date = r.get("head_date") or r["date"]
-        base_label = f"{base_date}\n{r['base_short']} (base)"
-        cur_label = f"{head_date}\n{r['head_short']} (head)"
-        base_point: dict[str, Any] = {"profiles": {}}
-        cur_point: dict[str, Any] = {"profiles": {}}
-        for name, p in r.get("profiles", {}).items():
-            base_point["profiles"][name] = {
-                "ops_per_sec": p.get("base_ops_per_sec", 0.0),
-                "keys_per_sec": p.get("base_keys_per_sec", 0.0),
-                "put_p50_ms": p.get("base_put_p50_ms", 0.0),
-                "put_p99_ms": p.get("base_put_p99_ms", 0.0),
-                "get_p99_ms": p.get("base_get_p99_ms", 0.0),
-                "exist_p99_ms": p.get("base_exist_p99_ms", 0.0),
-                "bytes_per_key": p.get("base_bytes_per_key", 0.0),
-                "peak_rss_gib": p.get("base_peak_rss_gib", 0.0),
-                "peak_util_pct": p.get("base_peak_util_pct", 0.0),
-                "evict_pass_max_ms": p.get("base_evict_pass_max_ms", 0.0),
-            }
-            cur_point["profiles"][name] = {
-                "ops_per_sec": p.get("cur_ops_per_sec", 0.0),
-                "keys_per_sec": p.get("cur_keys_per_sec", 0.0),
-                "put_p50_ms": p.get("cur_put_p50_ms", 0.0),
-                "put_p99_ms": p.get("cur_put_p99_ms", 0.0),
-                "get_p99_ms": p.get("cur_get_p99_ms", 0.0),
-                "exist_p99_ms": p.get("cur_exist_p99_ms", 0.0),
-                "bytes_per_key": p.get("cur_bytes_per_key", 0.0),
-                "peak_rss_gib": p.get("cur_peak_rss_gib", 0.0),
-                "peak_util_pct": p.get("cur_peak_util_pct", 0.0),
-                "evict_pass_max_ms": p.get("cur_evict_pass_max_ms", 0.0),
-            }
-        return [base_label, cur_label], [base_point, cur_point]
+    first = history[0]
+    base_date = first.get("base_date") or first["date"]
+    labels: list[str] = []
+    points: list[dict[str, Any]] = []
 
-    labels = [f"{r['date'][5:]}\n{r['head_short']}" for r in history]
-    points = []
+    if len(history) == 1:
+        head_date = first.get("head_date") or first["date"]
+        labels.append(f"{base_date}\n{first['base_short']} (base)")
+        labels.append(f"{head_date}\n{first['head_short']} (head)")
+        points.append({"profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
+        points.append({"profiles": {n: _extract_side(p, "cur") for n, p in first.get("profiles", {}).items()}})
+        return labels, points
+
+    # Multi-day timeline: start with base anchor, then each run's head commit.
+    labels.append(f"{base_date[5:]}\n{first['base_short']}")
+    points.append({"profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
     for r in history:
-        entry: dict[str, Any] = {"profiles": {}}
-        for name, p in r.get("profiles", {}).items():
-            entry["profiles"][name] = {
-                "ops_per_sec": p.get("cur_ops_per_sec", 0.0),
-                "keys_per_sec": p.get("cur_keys_per_sec", 0.0),
-                "put_p50_ms": p.get("cur_put_p50_ms", 0.0),
-                "put_p99_ms": p.get("cur_put_p99_ms", 0.0),
-                "get_p99_ms": p.get("cur_get_p99_ms", 0.0),
-                "exist_p99_ms": p.get("cur_exist_p99_ms", 0.0),
-                "bytes_per_key": p.get("cur_bytes_per_key", 0.0),
-                "peak_rss_gib": p.get("cur_peak_rss_gib", 0.0),
-                "peak_util_pct": p.get("cur_peak_util_pct", 0.0),
-                "evict_pass_max_ms": p.get("cur_evict_pass_max_ms", 0.0),
-            }
-        points.append(entry)
+        d = r.get("head_date") or r["date"]
+        labels.append(f"{d[5:]}\n{r['head_short']}")
+        points.append({"profiles": {n: _extract_side(p, "cur") for n, p in r.get("profiles", {}).items()}})
     return labels, points
+
+
+def _select_tick_indices(n: int, max_ticks: int = 7) -> list[int]:
+    """Select evenly spaced X-axis tick indices (always including first and last)
+    so 30-day charts never suffer from overlapping labels.
+    """
+    if n <= max_ticks:
+        return list(range(n))
+    step = (n - 1) / (max_ticks - 1)
+    idxs = sorted({round(i * step) for i in range(max_ticks)})
+    if idxs[-1] != n - 1:
+        idxs[-1] = n - 1
+    return idxs
 
 
 def _style_axis(
@@ -123,19 +136,26 @@ def _style_axis(
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_color("#9ca3af")
     ax.spines["bottom"].set_color("#9ca3af")
-    rot = 25 if len(labels) > 5 else 0
-    ax.set_xticks(xs)
-    ax.set_xticklabels(labels, fontsize=8.5, rotation=rot)
+
+    tick_idxs = _select_tick_indices(len(labels), max_ticks=7)
+    tick_labels = [
+        labels[i].split("\n")[0] if len(labels) > 8 else labels[i] for i in tick_idxs
+    ]
+    rot = 20 if len(labels) > 6 else 0
+    ax.set_xticks(tick_idxs)
+    ax.set_xticklabels(tick_labels, fontsize=8.5, rotation=rot)
+
     if len(xs) == 2:
         ax.set_xlim(-0.18, 1.32)
     else:
-        ax.set_xlim(-0.25, len(xs) - 0.55)
+        right_pad = max(0.45, (len(xs) - 1) * 0.14)
+        ax.set_xlim(-0.35, (len(xs) - 1) + right_pad)
     if fmt_thousands:
         ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:,.0f}"))
 
 
 def _pad_ylim(ax: Any, vals: list[float], floor_zero: bool = True) -> None:
-    clean = [v for v in vals if v is not None]
+    clean = [v for v in vals if v is not None and math.isfinite(v)]
     if not clean:
         return
     lo, hi = min(clean), max(clean)
@@ -151,7 +171,6 @@ def _annotate_endpoints(
     series_items: list[tuple[list[float], str, str]],
     value_fmt: str,
 ) -> None:
-    """Annotate the rightmost data point of each series with collision avoidance."""
     if not xs or not series_items:
         return
     last_x = xs[-1]
@@ -159,21 +178,21 @@ def _annotate_endpoints(
     yrange = max(ymax - ymin, 1e-9)
     min_gap = yrange * 0.075
 
-    # Sort endpoints bottom-up and push overlapping labels apart slightly.
     entries = []
     for ys, color, _ in series_items:
-        if ys and ys[-1] is not None:
+        if ys and math.isfinite(ys[-1]):
             entries.append([float(ys[-1]), float(ys[-1]), color])
     entries.sort(key=lambda e: e[0])
     for i in range(1, len(entries)):
         if entries[i][1] - entries[i - 1][1] < min_gap:
             entries[i][1] = entries[i - 1][1] + min_gap
 
+    dx = 0.04 if len(xs) == 2 else max(0.12, (len(xs) - 1) * 0.025)
     for raw_y, label_y, color in entries:
         ax.annotate(
             value_fmt.format(raw_y),
             xy=(last_x, raw_y),
-            xytext=(last_x + (0.04 if len(xs) == 2 else 0.08), label_y),
+            xytext=(last_x + dx, label_y),
             fontsize=8,
             fontweight="bold",
             color=color,
@@ -216,18 +235,25 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
                 profile_names.append(name)
 
     xs = list(range(len(labels)))
+    ms = 6 if len(xs) <= 10 else 4
 
-    # 1. Throughput chart (Ops/s & Keys/s) — shared bottom legend, zero overlap
+    def _series(pname: str, key: str) -> list[float]:
+        return [
+            _as_float(pt["profiles"].get(pname, {}).get(key))
+            for pt in points
+        ]
+
+    # 1. Throughput chart (Ops/s & Keys/s)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 4.9), dpi=160)
     ops_series, keys_series = [], []
     handles, leg_labels = [], []
     for idx, pname in enumerate(profile_names):
         c = PALETTE[idx % len(PALETTE)]
         mk = MARKERS[idx % len(MARKERS)]
-        ops = [pt["profiles"].get(pname, {}).get("ops_per_sec", 0.0) for pt in points]
-        keys = [pt["profiles"].get(pname, {}).get("keys_per_sec", 0.0) for pt in points]
-        (ln,) = ax1.plot(xs, ops, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
-        ax2.plot(xs, keys, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
+        ops = _series(pname, "ops_per_sec")
+        keys = _series(pname, "keys_per_sec")
+        (ln,) = ax1.plot(xs, ops, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+        ax2.plot(xs, keys, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
         handles.append(ln)
         leg_labels.append(pname)
         ops_series.append((ops, c, pname))
@@ -253,12 +279,12 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     for idx, pname in enumerate(profile_names):
         c = PALETTE[idx % len(PALETTE)]
         mk = MARKERS[idx % len(MARKERS)]
-        put_p99 = [pt["profiles"].get(pname, {}).get("put_p99_ms", 0.0) for pt in points]
-        put_p50 = [pt["profiles"].get(pname, {}).get("put_p50_ms", 0.0) for pt in points]
-        get_p99 = [pt["profiles"].get(pname, {}).get("get_p99_ms", 0.0) for pt in points]
-        (ln,) = ax1.plot(xs, put_p99, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
-        ax2.plot(xs, put_p50, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
-        ax3.plot(xs, get_p99, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
+        put_p99 = _series(pname, "put_p99_ms")
+        put_p50 = _series(pname, "put_p50_ms")
+        get_p99 = _series(pname, "get_p99_ms")
+        (ln,) = ax1.plot(xs, put_p99, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+        ax2.plot(xs, put_p50, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+        ax3.plot(xs, get_p99, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
         handles.append(ln)
         leg_labels.append(pname)
         p99_s.append((put_p99, c, pname))
@@ -281,29 +307,29 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     fig.savefig(lat_path)
     plt.close(fig)
 
-    # 3. Memory & Eviction Health chart (B/key, Peak RSS, Max Eviction Pass)
+    # 3. Memory & Eviction Health chart (Sync B/key, Peak RSS, Max Eviction Pass)
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.0, 4.9), dpi=160)
     bpk_s, rss_s, ev_s = [], [], []
     handles, leg_labels = [], []
     for idx, pname in enumerate(profile_names):
         c = PALETTE[idx % len(PALETTE)]
         mk = MARKERS[idx % len(MARKERS)]
-        bpk = [pt["profiles"].get(pname, {}).get("bytes_per_key", 0.0) for pt in points]
-        rss = [pt["profiles"].get(pname, {}).get("peak_rss_gib", 0.0) for pt in points]
-        ev = [pt["profiles"].get(pname, {}).get("evict_pass_max_ms", 0.0) for pt in points]
-        if any(v > 0 for v in bpk):
-            (ln,) = ax1.plot(xs, bpk, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
+        bpk = _series(pname, "bytes_per_key")
+        rss = _series(pname, "peak_rss_gib")
+        ev = _series(pname, "evict_pass_max_ms")
+        if any(math.isfinite(v) and v > 0 for v in bpk):
+            (ln,) = ax1.plot(xs, bpk, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
             handles.append(ln)
             leg_labels.append(pname)
             bpk_s.append((bpk, c, pname))
-        if any(v > 0 for v in rss):
-            ax2.plot(xs, rss, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
+        if any(math.isfinite(v) and v > 0 for v in rss):
+            ax2.plot(xs, rss, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
             rss_s.append((rss, c, pname))
-        if any(v > 0 for v in ev):
-            ax3.plot(xs, ev, marker=mk, markersize=6, linewidth=2.2, color=c, label=pname)
+        if any(math.isfinite(v) and v > 0 for v in ev):
+            ax3.plot(xs, ev, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
             ev_s.append((ev, c, pname))
 
-    _style_axis(ax1, "Memory Overhead per Key", "Bytes / key", xs, labels, fmt_thousands=True)
+    _style_axis(ax1, "Memory Overhead per Key (Sync)", "Bytes / key", xs, labels, fmt_thousands=True)
     _style_axis(ax2, "Peak Master RSS", "RSS (GiB)", xs, labels)
     _style_axis(ax3, "Max Eviction Pass Latency", "Duration (ms)", xs, labels)
     _pad_ylim(ax1, [v for ys, _, _ in bpk_s for v in ys], floor_zero=False)

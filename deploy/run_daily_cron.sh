@@ -8,11 +8,20 @@ mkdir -p "${LOG_DIR}"
 export PATH="${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
 LOG_FILE="${LOG_DIR}/daily-$(date +%Y%m%d-%H%M%S).log"
 
-# Keep last 30 cron logs
-ls -1t "${LOG_DIR}"/daily-*.log 2>/dev/null | tail -n +31 | xargs -r rm -f
+# Open current log first, then safely prune old logs (>30) without failing on empty dir.
+{
+  echo "=== Mooncake Master Bench start: $(date -Iseconds) ==="
+  shopt -s nullglob
+  old_logs=("${LOG_DIR}"/daily-*.log)
+  shopt -u nullglob
+  if (( ${#old_logs[@]} > 31 )); then
+    # Filenames are lexicographically ordered by timestamp; drop oldest entries.
+    drop_count=$(( ${#old_logs[@]} - 31 ))
+    rm -f -- "${old_logs[@]:0:${drop_count}}"
+  fi
 
-echo "=== Mooncake Master Daily Bench start: $(date -Iseconds) ===" | tee -a "${LOG_FILE}"
-cd "${REPO_DIR}"
-"${REPO_DIR}/.venv/bin/python" "${REPO_DIR}/scripts/run_daily.py" \
-  --config "${REPO_DIR}/config/bench.yaml" "$@" 2>&1 | tee -a "${LOG_FILE}"
-echo "=== Mooncake Master Daily Bench end: $(date -Iseconds) ===" | tee -a "${LOG_FILE}"
+  cd "${REPO_DIR}"
+  "${REPO_DIR}/.venv/bin/python" "${REPO_DIR}/scripts/run_daily.py" \
+    --config "${REPO_DIR}/config/bench.yaml" "$@"
+  echo "=== Mooncake Master Bench end: $(date -Iseconds) ==="
+} 2>&1 | tee -a "${LOG_FILE}"
