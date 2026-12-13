@@ -21,6 +21,7 @@ from unittest import mock
 from scripts.build_manager import BuildArtifact, BuildManager, sanitized_subprocess_env
 from scripts.llm_triage import build_compact_llm_payload, deterministic_triage
 from scripts.perf_profiler import (
+    _compute_sync_bytes_per_key,
     _read_samples_bin,
     analyze_folded_pair,
     classify_symbol,
@@ -28,7 +29,7 @@ from scripts.perf_profiler import (
     render_diff_flamegraph_svg,
     symbolize_sampler_dir,
 )
-from scripts.plot_trends import _select_tick_indices, generate_trend_charts
+from scripts.plot_trends import _build_series_points, _select_tick_indices, generate_trend_charts
 from scripts.publish_github import (
     _iter_paginated,
     _validate_artifact_path,
@@ -1433,6 +1434,29 @@ class TestPipeline(unittest.TestCase):
 
     def test_30_day_charts_regression_guards_and_compact_llm_payload(self) -> None:
         self.assertLessEqual(len(_select_tick_indices(31, max_ticks=7)), 7)
+        # Verify _compute_sync_bytes_per_key uses median of >=98% peak-key crest and ignores troughs
+        snaps = [
+            (1_500_000_000, 0, 500_000, 0, 0, 0, 0),    # post-eviction trough (3000 B/key) -> ignored
+            (1_250_000_000, 0, 1_000_000, 0, 0, 0, 0),  # crest 1250.0
+            (1_260_000_000, 0, 995_000, 0, 0, 0, 0),    # crest 1266.3
+            (1_240_000_000, 0, 990_000, 0, 0, 0, 0),    # crest 1252.5
+        ]
+        self.assertEqual(_compute_sync_bytes_per_key(snaps), 1252.5)
+        self.assertIsNone(_compute_sync_bytes_per_key([]))
+
+        # Verify upsert_history_atomic deduplicates same date even when base/head differ,
+        # and _build_series_points collapses duplicate consecutive (head_date, head_short) points.
+        with tempfile.TemporaryDirectory() as td:
+            h_dedup = Path(td) / "dedup.jsonl"
+            r1 = _sample_run(verdict="pass", date="2026-12-12", base="aaaa111100000000", head="bbbb222200000000")
+            r2 = _sample_run(verdict="pass", date="2026-12-12", base="bbbb222200000000", head="bbbb222200000000")
+            upsert_history_atomic(h_dedup, r1)
+            rows = upsert_history_atomic(h_dedup, r2)
+            self.assertEqual(len(rows), 1)
+            labels, pts = _build_series_points([r1, r2])
+            self.assertEqual(len(labels), 2)
+            self.assertEqual(len(pts), 2)
+
         with tempfile.TemporaryDirectory() as td:
             hist = Path(td) / "history.jsonl"
             for day in range(1, 31):

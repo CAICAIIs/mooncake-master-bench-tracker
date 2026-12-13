@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import struct
 import subprocess
 import threading
@@ -366,6 +367,27 @@ def _wait_ready(metrics_port: int, proc: subprocess.Popen[Any], timeout_s: float
     raise RuntimeError(f"mooncake_master did not become ready on metrics port {metrics_port}")
 
 
+def _compute_sync_bytes_per_key(
+    snapshots: list[tuple[int, int, int, int, int, int, int]]
+) -> float | None:
+    """Compute synchronized Bytes/key from the median of top peak-key snapshots
+    (within 98% of peak_keys, up to 5 samples) to suppress sawtooth eviction
+    scrape jitter while preserving same-timestamp (rss / key_count) accuracy.
+    """
+    valid = [(s[0], s[2]) for s in snapshots if s[0] > 0 and s[2] > 0]
+    if not valid:
+        return None
+    peak_keys = max(k for _, k in valid)
+    crest_floor = peak_keys * 0.98
+    crest = sorted(
+        (pair for pair in valid if pair[1] >= crest_floor),
+        key=lambda pair: pair[1],
+        reverse=True,
+    )[:5]
+    ratios = [rss / keys for rss, keys in crest]
+    return round(float(statistics.median(ratios)), 1)
+
+
 def run_observed_pass(
     master_bin: Path,
     bench_bin: Path,
@@ -466,7 +488,7 @@ def run_observed_pass(
             if mproc.poll() is not None:
                 break
             _capture_snapshot()
-            stop_poll.wait(0.25)
+            stop_poll.wait(0.10)
 
     poll_thread = threading.Thread(target=_poll_loop, daemon=True)
     try:
@@ -531,14 +553,9 @@ def run_observed_pass(
         peak_hwm = max(s[1] for s in snapshots)
         peak_mem = max(peak_rss, peak_hwm)
         peak_keys = max(s[2] for s in snapshots)
-        # Synchronized B/key computed from the snapshot where key_count reached its peak
-        # (same timestamp RSS / same timestamp key_count — avoids cross-time peak division).
-        peak_key_snap = max(snapshots, key=lambda s: s[2])
-        sync_bpk = (
-            round(peak_key_snap[0] / peak_key_snap[2], 1)
-            if peak_key_snap[2] > 0 and peak_key_snap[0] > 0
-            else None
-        )
+        # Synchronized B/key computed as median across the peak-key crest snapshots
+        # (same-timestamp RSS / key_count within 98% of peak_keys).
+        sync_bpk = _compute_sync_bytes_per_key(snapshots)
         util_vals = [s[3] / s[4] * 100.0 for s in snapshots if s[4] > 0]
         peak_util = round(max(util_vals), 2) if util_vals else None
         alloc_fail = max(s[5] for s in snapshots)

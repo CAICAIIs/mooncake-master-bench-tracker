@@ -97,13 +97,19 @@ def _build_series_points(history: list[dict[str, Any]]) -> tuple[list[str], list
         points.append({"profiles": {n: _extract_side(p, "cur") for n, p in first.get("profiles", {}).items()}})
         return labels, points
 
-    # Multi-day timeline: start with base anchor, then each run's head commit.
+    # Multi-day timeline: start with base anchor, then each unique (head_date, head_short) point
+    # (keeping the latest record if duplicate same-day points ever appear in history).
     labels.append(f"{base_date[5:]}\n{first['base_short']}")
     points.append({"profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
     for r in history:
         d = r.get("head_date") or r["date"]
-        labels.append(f"{d[5:]}\n{r['head_short']}")
-        points.append({"profiles": {n: _extract_side(p, "cur") for n, p in r.get("profiles", {}).items()}})
+        lbl = f"{d[5:]}\n{r['head_short']}"
+        pt = {"profiles": {n: _extract_side(p, "cur") for n, p in r.get("profiles", {}).items()}}
+        if labels and labels[-1] == lbl:
+            points[-1] = pt
+        else:
+            labels.append(lbl)
+            points.append(pt)
     return labels, points
 
 

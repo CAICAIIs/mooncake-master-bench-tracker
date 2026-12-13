@@ -250,21 +250,23 @@ def upsert_history_atomic(
     history_path: Path, run_record: dict[str, Any]
 ) -> list[dict[str, Any]]:
     existing_all = load_history(history_path, max_points=10000)
+    target_date = run_record.get("date")
+    # Keep exactly one canonical daily record per calendar date so re-runs on the
+    # same day never produce duplicate X-axis points in trend charts.
+    deduped: list[dict[str, Any]] = []
     replaced = False
-    for idx_h, prev in enumerate(existing_all):
-        if (
-            prev.get("date") == run_record["date"]
-            and prev.get("base_sha") == run_record["base_sha"]
-            and prev.get("head_sha") == run_record["head_sha"]
-        ):
-            existing_all[idx_h] = run_record
-            replaced = True
-            break
+    for prev in existing_all:
+        if target_date and prev.get("date") == target_date:
+            if not replaced:
+                deduped.append(run_record)
+                replaced = True
+            continue
+        deduped.append(prev)
     if not replaced:
-        existing_all.append(run_record)
-    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in existing_all) + "\n"
+        deduped.append(run_record)
+    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in deduped) + "\n"
     atomic_write_text(history_path, payload)
-    return existing_all[-365:]
+    return deduped[-365:]
 
 
 def ensure_sampler_built(repo_root: Path) -> Path | None:
