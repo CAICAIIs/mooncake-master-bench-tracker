@@ -399,11 +399,14 @@ def run_observed_pass(
     metrics_port: int,
     sampler_so: Path | None = None,
     amplify_override: int | None = None,
-    bench_timeout: int = 3600,
+    bench_timeout: int | None = None,
 ) -> dict[str, Any]:
     """Run one standalone Master + bench pass to collect synchronized RSS/key-count
     telemetry, /metrics, eviction logs, OR (when sampler_so is set) 99Hz SIGPROF stacks.
     """
+    eff_bench_timeout = (
+        bench_timeout if bench_timeout is not None else int(bench_cfg.get("bench_timeout_sec", 3600))
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     master_log = out_dir / "master.log"
     bench_log = out_dir / "bench.log"
@@ -501,7 +504,7 @@ def run_observed_pass(
                 stderr=subprocess.STDOUT,
                 env=sanitized_subprocess_env(),
                 text=True,
-                timeout=bench_timeout,
+                timeout=eff_bench_timeout,
                 check=False,
             )
 
@@ -516,7 +519,7 @@ def run_observed_pass(
         if sampler_so is not None and sampler_so.is_file() and mproc.poll() is None:
             try:
                 os.kill(mproc.pid, signal.SIGUSR1)
-                deadline = time.monotonic() + 8.0
+                deadline = time.monotonic() + 30.0
                 while time.monotonic() < deadline and not (sampler_dir / "done.marker").is_file():
                     time.sleep(0.05)
                 sampler_flushed = (sampler_dir / "done.marker").is_file()
@@ -545,7 +548,7 @@ def run_observed_pass(
                     os.killpg(mproc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                mproc.wait(timeout=5)
+                mproc.wait(timeout=60)
 
     evict = parse_eviction_log(master_log, base_year=run_year)
     if snapshots:

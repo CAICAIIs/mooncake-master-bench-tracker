@@ -42,7 +42,7 @@ namespace {
 
 constexpr uint32_t kMaxFrames = 48;
 constexpr size_t kRecordWords = 2 + kMaxFrames;  // [atomic_tag, reserved, pc...]
-constexpr size_t kMaxSamples = 250000;
+constexpr size_t kMaxSamples = 1000000;          // Supports full 200M-key multi-minute passes without drops
 constexpr size_t kBufferBytes = kMaxSamples * kRecordWords * sizeof(uint64_t);
 constexpr uint32_t kMagic = 0x534D504Cu;
 

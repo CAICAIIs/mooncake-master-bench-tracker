@@ -57,9 +57,11 @@ benchmark:
   seed: 42
   speed: 0
   rpc_threads: 64
-  eviction_worker_threads: 4
+  eviction_worker_threads: 16
   clone_spread_us: 1000
   rpc_timeout_ms: 60000
+  runner_timeout_sec: 14400
+  bench_timeout_sec: 3600
   base_port: 51100
   runs: 3
   confirm_regression: true
@@ -71,26 +73,28 @@ benchmark:
   # Profile selected for the independent post-gate CPU profiling & Diff FlameGraph pass.
   # Uses the profile's own amplify so RSS / B/key stay strictly comparable across all profiles.
   perf_profile: fast25-toolagent
-  # Core daily profile matrix (fast, complementary, ~15-25 min total on 180-core host).
+  # Core daily 200M-key profile matrix (~1.5-2h total on 180-core / 1.9 TiB host).
+  # - Eviction profiles: amplify=200 (200M total keys, 20 GiB/clone @ 0.80 watermark -> ~140M resident, ~120-130 GiB RSS).
+  # - Cold-fill profile: amplify=187 (200.7M resident keys, 64 GiB/clone, zero eviction -> ~185 GiB RSS).
   profiles:
     - name: fast25-toolagent
-      amplify: 2
-      segment_bytes: 17179869184       # 16 GiB -> drives sustained eviction at 0.90 watermark
-      eviction_high_watermark_ratio: 0.90
+      amplify: 200
+      segment_bytes: 21474836480       # 20 GiB/clone -> sustained eviction at 0.80 watermark (~140M resident keys)
+      eviction_high_watermark_ratio: 0.80
       allow_eviction: true
     - name: qwen-bailian-tob
-      amplify: 2
-      segment_bytes: 17179869184       # 16 GiB
-      eviction_high_watermark_ratio: 0.90
+      amplify: 200
+      segment_bytes: 21474836480       # 20 GiB/clone
+      eviction_high_watermark_ratio: 0.80
       allow_eviction: true
     - name: freeinference-agent
-      amplify: 2
-      segment_bytes: 17179869184       # 16 GiB
-      eviction_high_watermark_ratio: 0.90
+      amplify: 200
+      segment_bytes: 21474836480       # 20 GiB/clone
+      eviction_high_watermark_ratio: 0.80
       allow_eviction: true
     - name: qwen3.5-9b-coldfill
-      amplify: 2
-      segment_bytes: 68719476736       # 64 GiB -> resident cold-fill, zero eviction
+      amplify: 187
+      segment_bytes: 68719476736       # 64 GiB/clone -> ~200.7M resident keys, zero eviction
       eviction_high_watermark_ratio: 1.0
       allow_eviction: false
 

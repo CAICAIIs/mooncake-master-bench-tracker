@@ -569,7 +569,7 @@ def _terminate_process_group(
 
     if proc.poll() is None or _pgrp_alive(proc.pid):
         _signal_pgrp_or_pid(proc.pid, signal.SIGKILL)
-        kill_deadline = time.monotonic() + 10.0
+        kill_deadline = time.monotonic() + 30.0
         while (proc.poll() is None or _pgrp_alive(proc.pid)) and time.monotonic() < kill_deadline:
             try:
                 if proc.poll() is None:
@@ -709,7 +709,7 @@ def _reap_tracked_masters(
     ]
     for pgid, _ in live:
         _signal_pgrp_or_pid(pgid, signal.SIGKILL)
-    kill_deadline = time.monotonic() + 3.0
+    kill_deadline = time.monotonic() + 30.0
     while (
         any(_pgrp_alive(pgid) and _entry_matches_for_signal(pgid, st, expected_names) for pgid, st in live)
         and time.monotonic() < kill_deadline
@@ -725,13 +725,18 @@ def run_ab_profile(
     out_dir: Path,
     base_port: int,
     runs_override: int | None = None,
-    runner_timeout: int = 7200,
+    runner_timeout: int | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run upstream master_trace_runner.py for one profile and strictly validate
     verdict enum and exit-code parity. Holds continuous signal protection across
     launch, wait, and unified finally cleanup so neither timeout nor interrupt
     at any instruction can leak runner or independent-session master processes.
     """
+    eff_runner_timeout = (
+        runner_timeout
+        if runner_timeout is not None
+        else int(bench_cfg.get("runner_timeout_sec", 14400))
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     gate_path = out_dir / "gate.json"
     gate_path.unlink(missing_ok=True)
@@ -797,6 +802,7 @@ def run_ab_profile(
         f"--base-port={base_port}",
         f"--current-port={base_port + 1}",
         "--stop-timeout=15",
+        f"--bench-timeout={int(bench_cfg.get('bench_timeout_sec', 3600))}",
         "--allow-eviction" if profile_cfg["allow_eviction"] else "--no-allow-eviction",
     ]
     print(
@@ -814,7 +820,7 @@ def run_ab_profile(
                 env=sanitized_subprocess_env(),
                 start_new_session=True,
             )
-            deadline = time.monotonic() + max(0.0, float(runner_timeout))
+            deadline = time.monotonic() + max(0.0, float(eff_runner_timeout))
             while not deferred:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
