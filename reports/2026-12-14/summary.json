@@ -1,0 +1,1205 @@
+{
+  "run": {
+    "run_id": "daily-20261214-230028-f6efa278_vs_d29059c0",
+    "run_kind": "daily",
+    "date": "2026-12-14",
+    "base_date": "2026-12-13",
+    "head_date": "2026-12-14",
+    "month": "2026-12",
+    "timestamp": "2026-12-14T23:00:28+08:00",
+    "schedule_mode": "daily",
+    "runs_per_profile": 3,
+    "upstream_repo": "kvcache-ai/Mooncake",
+    "tracker_repo": "CAICAIIs/mooncake-master-bench-tracker",
+    "tracker_branch": "main",
+    "base_sha": "f6efa278f3378df138c344f24754ace021e0f8e4",
+    "base_short": "f6efa278",
+    "head_sha": "d29059c0453579b15f31fc8d9caba7529759b6ff",
+    "head_short": "d29059c0",
+    "build_fingerprint": "2201f4ae4f94",
+    "overall_verdict": "inconclusive",
+    "confirmed_regression": false,
+    "elapsed_seconds": 10520.6,
+    "total_commits": 28,
+    "store_commits": [
+      {
+        "sha": "d29059c0453579b15f31fc8d9caba7529759b6ff",
+        "short_sha": "d29059c0",
+        "committed_at": "2026-12-14T22:18:05+08:00",
+        "author": "Teng Ma",
+        "subject": "[Store] Catch incompatible Master RPC payload changes in CI (#6300)"
+      },
+      {
+        "sha": "6585fea6847aa555baf3c3f0bc313b0e20a8b86c",
+        "short_sha": "6585fea6",
+        "committed_at": "2026-12-14T19:52:18+08:00",
+        "author": "Xuetao Li",
+        "subject": "[Store] Extract self-contained DfsManager and KvcsManager from MasterService (#6290)"
+      },
+      {
+        "sha": "adf6fa3cd13dee026e83c4ffa823f265b9528347",
+        "short_sha": "adf6fa3c",
+        "committed_at": "2026-12-14T10:39:42+00:00",
+        "author": "Xuwei Yang",
+        "subject": "[Store] Refactor standby pipeline into a strict unidirectional DAG (#6288)"
+      },
+      {
+        "sha": "b3c0411e029e2aa8a86dc5f2b61c62417e119196",
+        "short_sha": "b3c0411e",
+        "committed_at": "2026-12-14T16:49:45+08:00",
+        "author": "DHX98",
+        "subject": "[Bugfix][Store] Fix SSD promotion eviction wakeup and SerialCursor ordering (#6196)"
+      },
+      {
+        "sha": "bde42959ba5c6e4ea0543561f9021614327bc685",
+        "short_sha": "bde42959",
+        "committed_at": "2026-12-14T14:26:44+08:00",
+        "author": "Xuwei Yang",
+        "subject": "[Bugfix][Store] Wait for eviction thread to re-park in HighWatermarkWriteWakesEvictionImmediately (#6404)"
+      },
+      {
+        "sha": "9ce9078b5b7d91476f3c95eee98cd94089351428",
+        "short_sha": "9ce9078b",
+        "committed_at": "2026-12-14T14:25:24+08:00",
+        "author": "Wenjie Xu",
+        "subject": "[Store] Deflake SSD heal tests by covering the disk read in the lease (#6429)"
+      },
+      {
+        "sha": "a8b0896210952c08e8de7e7b858281569b1698d1",
+        "short_sha": "a8b08962",
+        "committed_at": "2026-12-14T14:06:33+08:00",
+        "author": "shizuku-desir7e",
+        "subject": "[Store] Extract HaJournal from MasterService (#6253)"
+      },
+      {
+        "sha": "ba1308c034feb7059539c53e75bb44033a533fcf",
+        "short_sha": "ba1308c0",
+        "committed_at": "2026-12-14T11:39:02+08:00",
+        "author": "Weixuan Liu",
+        "subject": "[Store] Replace the session dispatcher callback with a pull-based RetiredSessionQueue in ClientSessionRegistry (#6286)"
+      },
+      {
+        "sha": "ef5a4585c34b6d7060d429261f1436cc1fc1cd67",
+        "short_sha": "ef5a4585",
+        "committed_at": "2026-12-14T10:49:45+08:00",
+        "author": "Icedcoco",
+        "subject": "[Store] Improve etcd HA client startup UX (#5532)"
+      }
+    ],
+    "all_commits": [
+      {
+        "sha": "d29059c0453579b15f31fc8d9caba7529759b6ff",
+        "short_sha": "d29059c0",
+        "committed_at": "2026-12-14T22:18:05+08:00",
+        "author": "Teng Ma",
+        "subject": "[Store] Catch incompatible Master RPC payload changes in CI (#6300)"
+      },
+      {
+        "sha": "378593cbf3f41806b2b38774f9513939033a3699",
+        "short_sha": "378593cb",
+        "committed_at": "2026-12-14T12:43:31+00:00",
+        "author": "void",
+        "subject": "[TransferEngine] Port the barex fast path (#6088)"
+      },
+      {
+        "sha": "7e48c2f479487c7bee6ee2dba0be7a962b7a6256",
+        "short_sha": "7e48c2f4",
+        "committed_at": "2026-12-14T12:43:18+00:00",
+        "author": "metax-yi1zhang",
+        "subject": "[PG][MACA] support mooncake-pg in maca platform (#6237)"
+      },
+      {
+        "sha": "7d9ff013dcd106f7fe191cb7784e25c6218d274c",
+        "short_sha": "7d9ff013",
+        "committed_at": "2026-12-14T12:43:13+00:00",
+        "author": "gaochiyifeng",
+        "subject": "[Bugfix][TENT] Fall back to RDMA when the peer buffer lacks MNNVL registration (#6183)"
+      },
+      {
+        "sha": "55a437782169ff6152e8c8500437b1954e270fdc",
+        "short_sha": "55a43778",
+        "committed_at": "2026-12-14T12:17:07+00:00",
+        "author": "Xiao You",
+        "subject": "[TE] Support multi-owner shared_segment with aclrt VMM and kwargs tp_group compat (#5927)"
+      },
+      {
+        "sha": "6585fea6847aa555baf3c3f0bc313b0e20a8b86c",
+        "short_sha": "6585fea6",
+        "committed_at": "2026-12-14T19:52:18+08:00",
+        "author": "Xuetao Li",
+        "subject": "[Store] Extract self-contained DfsManager and KvcsManager from MasterService (#6290)"
+      },
+      {
+        "sha": "adf6fa3cd13dee026e83c4ffa823f265b9528347",
+        "short_sha": "adf6fa3c",
+        "committed_at": "2026-12-14T10:39:42+00:00",
+        "author": "Xuwei Yang",
+        "subject": "[Store] Refactor standby pipeline into a strict unidirectional DAG (#6288)"
+      },
+      {
+        "sha": "1426001278a917a761a07a6b8f3e6af97434c486",
+        "short_sha": "14260012",
+        "committed_at": "2026-12-14T10:16:09+00:00",
+        "author": "Vincent Gao",
+        "subject": "[CI/Build] Add Store Rust to PR module options (#6451)"
+      },
+      {
+        "sha": "b3c0411e029e2aa8a86dc5f2b61c62417e119196",
+        "short_sha": "b3c0411e",
+        "committed_at": "2026-12-14T16:49:45+08:00",
+        "author": "DHX98",
+        "subject": "[Bugfix][Store] Fix SSD promotion eviction wakeup and SerialCursor ordering (#6196)"
+      },
+      {
+        "sha": "052498dc5ead8e0b857ce7aa7fe0768f4f993206",
+        "short_sha": "052498dc",
+        "committed_at": "2026-12-14T16:27:35+08:00",
+        "author": "reven_spy",
+        "subject": "[Bugfix][Store-RS] Fix scoped hot-cache coherence across dummy workers and evict-all (#6406)"
+      },
+      {
+        "sha": "3022a2f6cffff2ce7b153f0f451035bb01371acc",
+        "short_sha": "3022a2f6",
+        "committed_at": "2026-12-14T15:32:45+08:00",
+        "author": "reven_spy",
+        "subject": "[Bugfix][Store-RS] Allow zero-storage HTTP reader runtimes in CompatRuntimeArgs::build (#6325)"
+      },
+      {
+        "sha": "5634963163b533a575f60b65a3c1a684ceacdf35",
+        "short_sha": "56349631",
+        "committed_at": "2026-12-14T15:29:24+08:00",
+        "author": "reven_spy",
+        "subject": "[Bugfix][Store-RS] Preserve generation and clear block key in LocalHotCache::invalidate_many (#6329)"
+      },
+      {
+        "sha": "5c0f9c8db5c8d03920ab3a76953b8f16be53b50f",
+        "short_sha": "5c0f9c8d",
+        "committed_at": "2026-12-14T15:18:09+08:00",
+        "author": "kun-llfl",
+        "subject": "[Store-RS] Use transparent huge pages for registered memory (#6153)"
+      },
+      {
+        "sha": "bde42959ba5c6e4ea0543561f9021614327bc685",
+        "short_sha": "bde42959",
+        "committed_at": "2026-12-14T14:26:44+08:00",
+        "author": "Xuwei Yang",
+        "subject": "[Bugfix][Store] Wait for eviction thread to re-park in HighWatermarkWriteWakesEvictionImmediately (#6404)"
+      },
+      {
+        "sha": "9ce9078b5b7d91476f3c95eee98cd94089351428",
+        "short_sha": "9ce9078b",
+        "committed_at": "2026-12-14T14:25:24+08:00",
+        "author": "Wenjie Xu",
+        "subject": "[Store] Deflake SSD heal tests by covering the disk read in the lease (#6429)"
+      },
+      {
+        "sha": "8df0b0739443a60470b489fd9024c738eb9f607d",
+        "short_sha": "8df0b073",
+        "committed_at": "2026-12-14T14:17:16+08:00",
+        "author": "reven_spy",
+        "subject": "[Bugfix][Store-RS] Reclaim tail capacity and broadcast wakeups in ColdRestoreStagingPool (#6294)"
+      },
+      {
+        "sha": "a8b0896210952c08e8de7e7b858281569b1698d1",
+        "short_sha": "a8b08962",
+        "committed_at": "2026-12-14T14:06:33+08:00",
+        "author": "shizuku-desir7e",
+        "subject": "[Store] Extract HaJournal from MasterService (#6253)"
+      },
+      {
+        "sha": "f88f12fe90a334a4c39d3cbce22c37b886e16cfa",
+        "short_sha": "f88f12fe",
+        "committed_at": "2026-12-14T13:02:33+08:00",
+        "author": "Rui Silva",
+        "subject": "[TE] fix(efa): do not keep a memory registration whose key is 0 (#6306)"
+      },
+      {
+        "sha": "d12c40e3afa8884b83620d9b19376c326590010e",
+        "short_sha": "d12c40e3",
+        "committed_at": "2026-12-14T04:53:48+00:00",
+        "author": "Junbo Niu",
+        "subject": "[PG] Send same-host chunks of the legacy collective path over NVLink (#5945)"
+      },
+      {
+        "sha": "1b2aa81935b4f14faf2e1121d3288da4c4be3034",
+        "short_sha": "1b2aa819",
+        "committed_at": "2026-12-14T04:15:20+00:00",
+        "author": "Prajjwal Chittori",
+        "subject": "[Bugfix] Do not recount deferred releases in Store-RS eviction (#6389)"
+      },
+      {
+        "sha": "4f0fe660ee6cfe40a2f99776df30bf7139187b20",
+        "short_sha": "4f0fe660",
+        "committed_at": "2026-12-14T11:58:47+08:00",
+        "author": "Stary",
+        "subject": "[CI] Notify Slack when a pre-release workflow finishes (#6370)"
+      },
+      {
+        "sha": "f0dec374771e45f575bbda627dcf62a86de3f8ea",
+        "short_sha": "f0dec374",
+        "committed_at": "2026-12-14T03:58:40+00:00",
+        "author": "CrazyCoder",
+        "subject": "[Perf][EP] Compute exact elastic buffer layout sizing and fix FP8 hybrid bounds (#6395)"
+      },
+      {
+        "sha": "ba1308c034feb7059539c53e75bb44033a533fcf",
+        "short_sha": "ba1308c0",
+        "committed_at": "2026-12-14T11:39:02+08:00",
+        "author": "Weixuan Liu",
+        "subject": "[Store] Replace the session dispatcher callback with a pull-based RetiredSessionQueue in ClientSessionRegistry (#6286)"
+      },
+      {
+        "sha": "1e3ad06307d0dde5a4e3ffc27821d7236d38f50e",
+        "short_sha": "1e3ad063",
+        "committed_at": "2026-12-14T03:20:18+00:00",
+        "author": "ygr9237",
+        "subject": "[Bugfix][Wheel] Preserve typed ragged rows in DataProto catalog reads (#6383)"
+      },
+      {
+        "sha": "d67141be2e84c94bc11f6dbefcccafe1f417ce63",
+        "short_sha": "d67141be",
+        "committed_at": "2026-12-14T03:00:19+00:00",
+        "author": "cherry77-cloud",
+        "subject": "[EP] Fix incomplete MUSA combine pre-waits (#6243)"
+      },
+      {
+        "sha": "ef5a4585c34b6d7060d429261f1436cc1fc1cd67",
+        "short_sha": "ef5a4585",
+        "committed_at": "2026-12-14T10:49:45+08:00",
+        "author": "Icedcoco",
+        "subject": "[Store] Improve etcd HA client startup UX (#5532)"
+      },
+      {
+        "sha": "2057ee94866133fafdd1c29965ef16524b6153cf",
+        "short_sha": "2057ee94",
+        "committed_at": "2026-12-14T10:25:33+08:00",
+        "author": "Zhanhao Cao",
+        "subject": "[Bugfix][PG] Support FP16 GPU reductions on the host-initiated collective path (#6402)"
+      },
+      {
+        "sha": "a2511c36a310e6648a3b530e7779ccfc8cbad6e8",
+        "short_sha": "a2511c36",
+        "committed_at": "2026-12-14T10:14:19+08:00",
+        "author": "Cruz Zhao",
+        "subject": "[Store] Keep extent store manifests in one append-only log (#6232)"
+      }
+    ],
+    "build_summary": "RelWithDebInfo (-O3 -g -fno-omit-frame-pointer -DNDEBUG), jemalloc=ON (base=True, cur=True), rpc_threads=64, speed=0, NUMA pinned (master=node0, bench=node1)",
+    "host_summary": "Linux x86_64 (180 vCPU Intel(R) Xeon(R) Platinum 8457C, 1929 GiB RAM)",
+    "perf_profile": "fast25-toolagent",
+    "profiles": {
+      "fast25-toolagent": {
+        "name": "fast25-toolagent",
+        "amplify": 200,
+        "allow_eviction": true,
+        "verdict": "pass",
+        "confirmed_regression": false,
+        "regressed_metrics": [],
+        "rps_spread_pct": 28.827,
+        "base_ops_per_sec": 121992.0,
+        "cur_ops_per_sec": 112980.0,
+        "ops_delta_pct": -7.39,
+        "base_keys_per_sec": 1907400.0,
+        "cur_keys_per_sec": 1766480.0,
+        "keys_delta_pct": -7.39,
+        "base_put_p50_ms": 2.094,
+        "cur_put_p50_ms": 2.11,
+        "put_p50_delta_pct": 0.76,
+        "base_put_p99_ms": 15.252,
+        "cur_put_p99_ms": 17.226,
+        "put_p99_delta_pct": 12.94,
+        "base_get_p50_ms": 0.795,
+        "cur_get_p50_ms": 0.799,
+        "get_p50_delta_pct": 0.5,
+        "base_get_p99_ms": 5.647,
+        "cur_get_p99_ms": 5.77,
+        "get_p99_delta_pct": 2.18,
+        "base_exist_p50_ms": 0.682,
+        "cur_exist_p50_ms": 0.709,
+        "exist_p50_delta_pct": 3.96,
+        "base_exist_p99_ms": 5.584,
+        "cur_exist_p99_ms": 5.698,
+        "exist_p99_delta_pct": 2.04,
+        "read_evicted_delta_pp": 0.094,
+        "base_peak_rss_gib": 124.673,
+        "cur_peak_rss_gib": 122.682,
+        "base_bytes_per_key": 934.2,
+        "cur_bytes_per_key": 929.0,
+        "bpk_delta_pct": -0.56,
+        "base_peak_util_pct": 81.97,
+        "cur_peak_util_pct": 81.12,
+        "base_evict_passes": 9,
+        "cur_evict_passes": 9,
+        "base_evict_pass_max_ms": 10463.14,
+        "cur_evict_pass_max_ms": 12239.95,
+        "evict_max_delta_pct": 16.98,
+        "cur_scan_ratio_avg": 4.67,
+        "cur_scan_ratio_max": 30.458,
+        "cur_moved_pct_avg": 26.24,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": {
+          "verdict": "pass",
+          "rps_verdict": "pass",
+          "rps_spread_pct": 28.827,
+          "read_evicted_verdict": "pass",
+          "op_metrics": {
+            "put": {
+              "samples": 3179688,
+              "gated": true,
+              "baseline_p50_us": 2093.96,
+              "current_p50_us": 2109.96,
+              "p50_increase_pct": 0.764,
+              "p50_spread_pct": 53.802,
+              "p99_spread_pct": 26.562,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": 25.639,
+              "p99_increase_pct": 12.939
+            },
+            "get": {
+              "samples": 3180873,
+              "gated": true,
+              "baseline_p50_us": 794.785,
+              "current_p50_us": 799.209,
+              "p50_increase_pct": 0.557,
+              "p50_spread_pct": 67.766,
+              "p99_spread_pct": 29.621,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": 6.149,
+              "p99_increase_pct": 2.179
+            },
+            "exist": {
+              "samples": 6395741,
+              "gated": true,
+              "baseline_p50_us": 682.362,
+              "current_p50_us": 709.31,
+              "p50_increase_pct": 3.949,
+              "p50_spread_pct": 70.938,
+              "p99_spread_pct": 30.882,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": 6.774,
+              "p99_increase_pct": 2.047
+            }
+          },
+          "thresholds": {
+            "max_rps_drop_pct": 10.0,
+            "max_p50_increase_pct": 10.0,
+            "max_p99_increase_pct": 25.0,
+            "max_read_evicted_pct": 1.0
+          },
+          "runs_ops_base": [
+            121992.0,
+            129895.0,
+            94728.3
+          ],
+          "runs_ops_cur": [
+            112980.0,
+            107000.0,
+            115882.0
+          ]
+        }
+      },
+      "qwen-bailian-tob": {
+        "name": "qwen-bailian-tob",
+        "amplify": 200,
+        "allow_eviction": true,
+        "verdict": "inconclusive",
+        "confirmed_regression": false,
+        "regressed_metrics": [],
+        "rps_spread_pct": 27.999,
+        "base_ops_per_sec": 144678.0,
+        "cur_ops_per_sec": 142155.0,
+        "ops_delta_pct": -1.74,
+        "base_keys_per_sec": 246435.0,
+        "cur_keys_per_sec": 242138.0,
+        "keys_delta_pct": -1.74,
+        "base_put_p50_ms": 1.871,
+        "cur_put_p50_ms": 2.188,
+        "put_p50_delta_pct": 16.94,
+        "base_put_p99_ms": 7.54,
+        "cur_put_p99_ms": 6.707,
+        "put_p99_delta_pct": -11.05,
+        "base_get_p50_ms": 0.834,
+        "cur_get_p50_ms": 0.872,
+        "get_p50_delta_pct": 4.56,
+        "base_get_p99_ms": 4.912,
+        "cur_get_p99_ms": 4.219,
+        "get_p99_delta_pct": -14.11,
+        "base_exist_p50_ms": 0.826,
+        "cur_exist_p50_ms": 0.877,
+        "exist_p50_delta_pct": 6.17,
+        "base_exist_p99_ms": 4.938,
+        "cur_exist_p99_ms": 4.227,
+        "exist_p99_delta_pct": -14.4,
+        "read_evicted_delta_pp": 0.006,
+        "base_peak_rss_gib": 123.283,
+        "cur_peak_rss_gib": 123.211,
+        "base_bytes_per_key": 943.9,
+        "cur_bytes_per_key": 940.7,
+        "bpk_delta_pct": -0.34,
+        "base_peak_util_pct": 85.61,
+        "cur_peak_util_pct": 80.09,
+        "base_evict_passes": 9,
+        "cur_evict_passes": 9,
+        "base_evict_pass_max_ms": 4781.31,
+        "cur_evict_pass_max_ms": 4358.23,
+        "evict_max_delta_pct": -8.85,
+        "cur_scan_ratio_avg": 1.405,
+        "cur_scan_ratio_max": 2.029,
+        "cur_moved_pct_avg": 27.18,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": {
+          "verdict": "inconclusive",
+          "rps_verdict": "pass",
+          "rps_spread_pct": 27.999,
+          "read_evicted_verdict": "pass",
+          "op_metrics": {
+            "put": {
+              "samples": 28922173,
+              "gated": true,
+              "baseline_p50_us": 1871.27,
+              "current_p50_us": 2187.87,
+              "p50_increase_pct": 16.919,
+              "p50_spread_pct": 36.299,
+              "p99_spread_pct": 19.691,
+              "p50_verdict": "inconclusive",
+              "p99_verdict": "pass",
+              "p95_increase_pct": -1.35,
+              "p99_increase_pct": -11.041
+            },
+            "get": {
+              "samples": 29191779,
+              "gated": true,
+              "baseline_p50_us": 834.195,
+              "current_p50_us": 871.895,
+              "p50_increase_pct": 4.519,
+              "p50_spread_pct": 36.045,
+              "p99_spread_pct": 23.855,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": -10.588,
+              "p99_increase_pct": -14.114
+            },
+            "exist": {
+              "samples": 58708229,
+              "gated": true,
+              "baseline_p50_us": 825.699,
+              "current_p50_us": 876.594,
+              "p50_increase_pct": 6.164,
+              "p50_spread_pct": 35.95,
+              "p99_spread_pct": 23.682,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": -10.225,
+              "p99_increase_pct": -14.384
+            }
+          },
+          "thresholds": {
+            "max_rps_drop_pct": 10.0,
+            "max_p50_increase_pct": 10.0,
+            "max_p99_increase_pct": 25.0,
+            "max_read_evicted_pct": 1.0
+          },
+          "runs_ops_base": [
+            135700.0,
+            176209.0,
+            144678.0
+          ],
+          "runs_ops_cur": [
+            142155.0,
+            143472.0,
+            140485.0
+          ]
+        }
+      },
+      "freeinference-agent": {
+        "name": "freeinference-agent",
+        "amplify": 200,
+        "allow_eviction": true,
+        "verdict": "inconclusive",
+        "confirmed_regression": false,
+        "regressed_metrics": [],
+        "rps_spread_pct": 29.872,
+        "base_ops_per_sec": 69033.7,
+        "cur_ops_per_sec": 70086.0,
+        "ops_delta_pct": 1.52,
+        "base_keys_per_sec": 1505340.0,
+        "cur_keys_per_sec": 1528290.0,
+        "keys_delta_pct": 1.52,
+        "base_put_p50_ms": 2.16,
+        "cur_put_p50_ms": 3.269,
+        "put_p50_delta_pct": 51.34,
+        "base_put_p99_ms": 18.146,
+        "cur_put_p99_ms": 16.503,
+        "put_p99_delta_pct": -9.05,
+        "base_get_p50_ms": 2.216,
+        "cur_get_p50_ms": 2.4,
+        "get_p50_delta_pct": 8.3,
+        "base_get_p99_ms": 12.252,
+        "cur_get_p99_ms": 9.567,
+        "get_p99_delta_pct": -21.91,
+        "base_exist_p50_ms": 0.983,
+        "cur_exist_p50_ms": 1.385,
+        "exist_p50_delta_pct": 40.9,
+        "base_exist_p99_ms": 10.551,
+        "cur_exist_p99_ms": 7.73,
+        "exist_p99_delta_pct": -26.74,
+        "read_evicted_delta_pp": 0.232,
+        "base_peak_rss_gib": 127.069,
+        "cur_peak_rss_gib": 125.146,
+        "base_bytes_per_key": 926.2,
+        "cur_bytes_per_key": 926.8,
+        "bpk_delta_pct": 0.06,
+        "base_peak_util_pct": 84.27,
+        "cur_peak_util_pct": 82.92,
+        "base_evict_passes": 7,
+        "cur_evict_passes": 8,
+        "base_evict_pass_max_ms": 8564.32,
+        "cur_evict_pass_max_ms": 8056.34,
+        "evict_max_delta_pct": -5.93,
+        "cur_scan_ratio_avg": 2.859,
+        "cur_scan_ratio_max": 9.851,
+        "cur_moved_pct_avg": 50.68,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": {
+          "verdict": "inconclusive",
+          "rps_verdict": "pass",
+          "rps_spread_pct": 29.872,
+          "read_evicted_verdict": "pass",
+          "op_metrics": {
+            "put": {
+              "samples": 2974126,
+              "gated": true,
+              "baseline_p50_us": 2159.67,
+              "current_p50_us": 3268.88,
+              "p50_increase_pct": 51.36,
+              "p50_spread_pct": 55.341,
+              "p99_spread_pct": 39.807,
+              "p50_verdict": "inconclusive",
+              "p99_verdict": "pass",
+              "p95_increase_pct": -24.463,
+              "p99_increase_pct": -9.059
+            },
+            "get": {
+              "samples": 1570886,
+              "gated": true,
+              "baseline_p50_us": 2215.54,
+              "current_p50_us": 2400.28,
+              "p50_increase_pct": 8.338,
+              "p50_spread_pct": 26.45,
+              "p99_spread_pct": 43.921,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": -25.462,
+              "p99_increase_pct": -21.912
+            },
+            "exist": {
+              "samples": 4585920,
+              "gated": true,
+              "baseline_p50_us": 982.929,
+              "current_p50_us": 1385.13,
+              "p50_increase_pct": 40.919,
+              "p50_spread_pct": 53.712,
+              "p99_spread_pct": 55.018,
+              "p50_verdict": "inconclusive",
+              "p99_verdict": "pass",
+              "p95_increase_pct": -30.382,
+              "p99_increase_pct": -26.732
+            }
+          },
+          "thresholds": {
+            "max_rps_drop_pct": 10.0,
+            "max_p50_increase_pct": 10.0,
+            "max_p99_increase_pct": 25.0,
+            "max_read_evicted_pct": 1.0
+          },
+          "runs_ops_base": [
+            69033.7,
+            59554.8,
+            80176.3
+          ],
+          "runs_ops_cur": [
+            81737.5,
+            63154.1,
+            70086.0
+          ]
+        }
+      },
+      "qwen3.5-9b-coldfill": {
+        "name": "qwen3.5-9b-coldfill",
+        "amplify": 187,
+        "allow_eviction": false,
+        "verdict": "pass",
+        "confirmed_regression": false,
+        "regressed_metrics": [],
+        "rps_spread_pct": 5.459,
+        "base_ops_per_sec": 20152.7,
+        "cur_ops_per_sec": 18759.0,
+        "ops_delta_pct": -6.92,
+        "base_keys_per_sec": 2223530.0,
+        "cur_keys_per_sec": 2069760.0,
+        "keys_delta_pct": -6.92,
+        "base_put_p50_ms": 13.127,
+        "cur_put_p50_ms": 14.308,
+        "put_p50_delta_pct": 9.0,
+        "base_put_p99_ms": 62.505,
+        "cur_put_p99_ms": 62.214,
+        "put_p99_delta_pct": -0.47,
+        "base_get_p50_ms": 4.148,
+        "cur_get_p50_ms": 4.471,
+        "get_p50_delta_pct": 7.79,
+        "base_get_p99_ms": 30.362,
+        "cur_get_p99_ms": 30.209,
+        "get_p99_delta_pct": -0.5,
+        "base_exist_p50_ms": 3.865,
+        "cur_exist_p50_ms": 4.197,
+        "exist_p50_delta_pct": 8.59,
+        "base_exist_p99_ms": 30.719,
+        "cur_exist_p99_ms": 30.327,
+        "exist_p99_delta_pct": -1.28,
+        "read_evicted_delta_pp": 0.0,
+        "base_peak_rss_gib": 173.054,
+        "cur_peak_rss_gib": 173.06,
+        "base_bytes_per_key": 926.0,
+        "cur_bytes_per_key": 926.0,
+        "bpk_delta_pct": 0.0,
+        "base_peak_util_pct": 38.38,
+        "cur_peak_util_pct": 40.32,
+        "base_evict_passes": 0,
+        "cur_evict_passes": 0,
+        "base_evict_pass_max_ms": null,
+        "cur_evict_pass_max_ms": null,
+        "evict_max_delta_pct": null,
+        "cur_scan_ratio_avg": null,
+        "cur_scan_ratio_max": null,
+        "cur_moved_pct_avg": null,
+        "cur_alloc_fail": 0,
+        "cur_partial_alloc": 0,
+        "gate_summary": {
+          "verdict": "pass",
+          "rps_verdict": "pass",
+          "rps_spread_pct": 5.459,
+          "read_evicted_verdict": "pass",
+          "op_metrics": {
+            "put": {
+              "samples": 834818,
+              "gated": true,
+              "baseline_p50_us": 13126.6,
+              "current_p50_us": 14307.9,
+              "p50_increase_pct": 8.999,
+              "p50_spread_pct": 6.345,
+              "p99_spread_pct": 1.832,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": 7.66,
+              "p99_increase_pct": -0.467
+            },
+            "get": {
+              "samples": 46630,
+              "gated": true,
+              "baseline_p50_us": 4148.37,
+              "current_p50_us": 4471.34,
+              "p50_increase_pct": 7.785,
+              "p50_spread_pct": 6.148,
+              "p99_spread_pct": 1.877,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": 7.603,
+              "p99_increase_pct": -0.507
+            },
+            "exist": {
+              "samples": 937258,
+              "gated": true,
+              "baseline_p50_us": 3865.17,
+              "current_p50_us": 4197.02,
+              "p50_increase_pct": 8.586,
+              "p50_spread_pct": 6.533,
+              "p99_spread_pct": 2.551,
+              "p50_verdict": "pass",
+              "p99_verdict": "pass",
+              "p95_increase_pct": 4.842,
+              "p99_increase_pct": -1.277
+            }
+          },
+          "thresholds": {
+            "max_rps_drop_pct": 10.0,
+            "max_p50_increase_pct": 10.0,
+            "max_p99_increase_pct": 25.0,
+            "max_read_evicted_pct": 1.0
+          },
+          "runs_ops_base": [
+            20152.7,
+            21246.4,
+            20146.2
+          ],
+          "runs_ops_cur": [
+            18759.0,
+            19332.1,
+            18719.8
+          ]
+        }
+      }
+    },
+    "bisect": null,
+    "triage_source": "deterministic",
+    "report_rel_path": "reports/2026-12-14/REPORT.md",
+    "flamegraph_rel_docs": "2026-12-14/diff-flamegraph-fast25-toolagent.svg"
+  },
+  "profiling": {
+    "base_samples": 64750,
+    "cur_samples": 61989,
+    "subsystems": [
+      {
+        "subsystem": "Locking & Synchronization",
+        "cur_pct": 29.75,
+        "base_pct": 25.2,
+        "delta_pct": 4.55
+      },
+      {
+        "subsystem": "Other / System",
+        "cur_pct": 22.55,
+        "base_pct": 22.99,
+        "delta_pct": -0.44
+      },
+      {
+        "subsystem": "Route / Hash / Table",
+        "cur_pct": 15.5,
+        "base_pct": 17.41,
+        "delta_pct": -1.92
+      },
+      {
+        "subsystem": "Memory Allocator & MemOps",
+        "cur_pct": 10.54,
+        "base_pct": 11.45,
+        "delta_pct": -0.9
+      },
+      {
+        "subsystem": "RPC & Coroutine (coro_rpc/asio)",
+        "cur_pct": 5.49,
+        "base_pct": 5.01,
+        "delta_pct": 0.49
+      },
+      {
+        "subsystem": "Read & Exist Path (Exist/Get/Lease)",
+        "cur_pct": 4.45,
+        "base_pct": 4.74,
+        "delta_pct": -0.29
+      },
+      {
+        "subsystem": "Write Path (PutStart/PutEnd)",
+        "cur_pct": 4.09,
+        "base_pct": 3.61,
+        "delta_pct": 0.48
+      },
+      {
+        "subsystem": "Eviction",
+        "cur_pct": 2.44,
+        "base_pct": 3.07,
+        "delta_pct": -0.63
+      },
+      {
+        "subsystem": "Metrics & Observability",
+        "cur_pct": 2.2,
+        "base_pct": 2.28,
+        "delta_pct": -0.08
+      },
+      {
+        "subsystem": "Allocator & Placement",
+        "cur_pct": 2.01,
+        "base_pct": 3.26,
+        "delta_pct": -1.25
+      },
+      {
+        "subsystem": "Serialization (struct_pack)",
+        "cur_pct": 0.98,
+        "base_pct": 0.98,
+        "delta_pct": -0.0
+      }
+    ],
+    "top_self": [
+      {
+        "function": "pthread_rwlock_unlock@GLIBC_2.2.5",
+        "self_pct": 12.58,
+        "inc_pct": 12.58,
+        "delta_self_pct": 2.01
+      },
+      {
+        "function": "pthread_rwlock_rdlock@@GLIBC_2.34",
+        "self_pct": 11.19,
+        "inc_pct": 11.19,
+        "delta_self_pct": 2.87
+      },
+      {
+        "function": "[libc.so.6]",
+        "self_pct": 9.37,
+        "inc_pct": 81.72,
+        "delta_self_pct": -1.35
+      },
+      {
+        "function": "std::__detail::_Node_iterator<std::pair<std::string, std::allocator<char> > const, mooncake::rout...",
+        "self_pct": 7.13,
+        "inc_pct": 7.13,
+        "delta_self_pct": -1.15
+      },
+      {
+        "function": "std::_Hash_bytes(void const*, unsigned long, unsigned long)@@CXXABI_1.3.5",
+        "self_pct": 4.95,
+        "inc_pct": 4.95,
+        "delta_self_pct": -0.56
+      },
+      {
+        "function": "[libjemalloc.so.2]",
+        "self_pct": 3.52,
+        "inc_pct": 3.6,
+        "delta_self_pct": -0.36
+      },
+      {
+        "function": "mooncake::MasterService::PrepareWriteStart(std::pair<unsigned long, unsigned long> const&, std::s...",
+        "self_pct": 3.04,
+        "inc_pct": 3.09,
+        "delta_self_pct": -0.15
+      },
+      {
+        "function": "pthread_mutex_lock@@GLIBC_2.2.5",
+        "self_pct": 2.75,
+        "inc_pct": 2.75,
+        "delta_self_pct": -0.23
+      },
+      {
+        "function": "mooncake::MasterService::AllocateMemoryReplicas(mooncake::ReplicaAllocationRequest const&, moonca...",
+        "self_pct": 2.66,
+        "inc_pct": 6.36,
+        "delta_self_pct": -0.09
+      },
+      {
+        "function": "mooncake::MasterService::MetadataAccessorRW::MetadataAccessorRW(mooncake::MasterService*, mooncak...",
+        "self_pct": 2.42,
+        "inc_pct": 6.96,
+        "delta_self_pct": -0.14
+      },
+      {
+        "function": "mooncake::MasterService::InsertMetadata(mooncake::MasterService::MetadataAccessorRW&, std::pair<u...",
+        "self_pct": 2.09,
+        "inc_pct": 4.52,
+        "delta_self_pct": -0.11
+      },
+      {
+        "function": "pthread_mutex_unlock@@GLIBC_2.2.5",
+        "self_pct": 1.92,
+        "inc_pct": 1.92,
+        "delta_self_pct": -0.04
+      },
+      {
+        "function": "mooncake::route::Guard<(mooncake::LockMode)1>::~Guard()",
+        "self_pct": 1.7,
+        "inc_pct": 2.28,
+        "delta_self_pct": -0.11
+      },
+      {
+        "function": "sendmsg@@GLIBC_2.2.5",
+        "self_pct": 1.49,
+        "inc_pct": 1.49,
+        "delta_self_pct": 0.24
+      },
+      {
+        "function": "ylt::metric::basic_static_counter<long>::inc(long) [clone .part.0]",
+        "self_pct": 1.42,
+        "inc_pct": 1.42,
+        "delta_self_pct": 0.01
+      },
+      {
+        "function": "mooncake::eviction::Evictor::Pass::RunEntry(mooncake::metadata::EvictionIndex::Entry const&, bool)",
+        "self_pct": 1.42,
+        "inc_pct": 8.73,
+        "delta_self_pct": -0.34
+      },
+      {
+        "function": "mooncake::StorageUsageTracker::GetUsage() const",
+        "self_pct": 1.26,
+        "inc_pct": 1.26,
+        "delta_self_pct": 1.26
+      },
+      {
+        "function": "recv@@GLIBC_2.2.5",
+        "self_pct": 1.26,
+        "inc_pct": 1.26,
+        "delta_self_pct": 0.18
+      },
+      {
+        "function": "epoll_wait@@GLIBC_2.3.2",
+        "self_pct": 1.07,
+        "inc_pct": 1.07,
+        "delta_self_pct": 0.12
+      },
+      {
+        "function": "mooncake::route::Guard<(mooncake::LockMode)1>::TearDown() const",
+        "self_pct": 0.95,
+        "inc_pct": 1.12,
+        "delta_self_pct": 0.05
+      }
+    ],
+    "top_inclusive": [
+      {
+        "function": "asio::detail::executor_op<asio::detail::binder0<coro_io::post_helper<async_simple::Try<std::vecto...",
+        "inc_pct": 40.09,
+        "self_pct": 0.03,
+        "delta_inc_pct": 0.88
+      },
+      {
+        "function": "mooncake::WrappedMasterService::BatchPutStart(std::pair<unsigned long, unsigned long> const&, std...",
+        "inc_pct": 39.36,
+        "self_pct": 0.09,
+        "delta_inc_pct": 0.95
+      },
+      {
+        "function": "mooncake::MasterService::PutStart(std::pair<unsigned long, unsigned long> const&, std::string, st...",
+        "inc_pct": 39.11,
+        "self_pct": 0.09,
+        "delta_inc_pct": 0.96
+      },
+      {
+        "function": "mooncake::MasterService::PutStart(std::pair<unsigned long, unsigned long> const&, std::string, st...",
+        "inc_pct": 24.11,
+        "self_pct": 0.1,
+        "delta_inc_pct": 24.11
+      },
+      {
+        "function": "asio::detail::executor_op<asio::detail::binder0<coro_io::post_helper<async_simple::Try<std::vecto...",
+        "inc_pct": 14.0,
+        "self_pct": 0.03,
+        "delta_inc_pct": 2.03
+      },
+      {
+        "function": "mooncake::WrappedMasterService::BatchPutEnd(std::pair<unsigned long, unsigned long> const&, std::...",
+        "inc_pct": 13.69,
+        "self_pct": 0.02,
+        "delta_inc_pct": 2.05
+      },
+      {
+        "function": "mooncake::MasterService::BatchPutEnd(std::pair<unsigned long, unsigned long> const&, std::vector<...",
+        "inc_pct": 13.67,
+        "self_pct": 0.06,
+        "delta_inc_pct": 2.04
+      },
+      {
+        "function": "mooncake::MasterService::AllocateAndInsertMetadata(mooncake::MasterService::MetadataAccessorRW&, ...",
+        "inc_pct": 13.36,
+        "self_pct": 0.07,
+        "delta_inc_pct": 13.36
+      },
+      {
+        "function": "std::_Function_handler<std::unique_ptr<std::__future_base::_Result_base, std::__future_base::_Res...",
+        "inc_pct": 10.2,
+        "self_pct": 0.0,
+        "delta_inc_pct": -2.53
+      },
+      {
+        "function": "mooncake::metadata::LeaseEvictionIndex::ShardedCursor::VisitRange(unsigned long, unsigned long, s...",
+        "inc_pct": 10.08,
+        "self_pct": 0.06,
+        "delta_inc_pct": -2.51
+      },
+      {
+        "function": "std::_Function_handler<bool (mooncake::metadata::EvictionIndex::Entry const&), mooncake::eviction...",
+        "inc_pct": 9.95,
+        "self_pct": 0.23,
+        "delta_inc_pct": -2.48
+      },
+      {
+        "function": "mooncake::eviction::Evictor::Pass::RunEntry(mooncake::metadata::EvictionIndex::Entry const&, bool)",
+        "inc_pct": 8.73,
+        "self_pct": 1.42,
+        "delta_inc_pct": -2.23
+      },
+      {
+        "function": "asio::detail::executor_op<asio::detail::binder0<coro_io::post_helper<async_simple::Try<std::vecto...",
+        "inc_pct": 8.58,
+        "self_pct": 0.05,
+        "delta_inc_pct": -1.16
+      },
+      {
+        "function": "mooncake::WrappedMasterService::BatchExistKey(std::vector<std::string, std::allocator<char> >, st...",
+        "inc_pct": 8.01,
+        "self_pct": 0.03,
+        "delta_inc_pct": -1.06
+      },
+      {
+        "function": "mooncake::MasterService::PutEnd(std::pair<unsigned long, unsigned long> const&, mooncake::ObjectM...",
+        "inc_pct": 7.99,
+        "self_pct": 0.88,
+        "delta_inc_pct": 0.3
+      },
+      {
+        "function": "mooncake::MasterService::BatchExistKey(std::vector<std::string, std::allocator<char> >, std::allo...",
+        "inc_pct": 7.97,
+        "self_pct": 0.0,
+        "delta_inc_pct": -1.04
+      },
+      {
+        "function": "asio::detail::executor_op<asio::detail::binder0<coro_io::post_helper<async_simple::Try<std::vecto...",
+        "inc_pct": 7.54,
+        "self_pct": 0.0,
+        "delta_inc_pct": -0.82
+      },
+      {
+        "function": "coro_io::post_helper<async_simple::Try<std::vector<tl::expected<mooncake::GetReplicaListResponse,...",
+        "inc_pct": 7.5,
+        "self_pct": 0.02,
+        "delta_inc_pct": -0.83
+      },
+      {
+        "function": "std::__detail::_Node_iterator<std::pair<std::string, std::allocator<char> > const, mooncake::rout...",
+        "inc_pct": 7.13,
+        "self_pct": 7.13,
+        "delta_inc_pct": -1.15
+      },
+      {
+        "function": "mooncake::MasterService::AllocateReplicas(std::string, std::allocator<char> > const&, unsigned lo...",
+        "inc_pct": 7.1,
+        "self_pct": 0.17,
+        "delta_inc_pct": 7.1
+      }
+    ],
+    "top_increases": [
+      {
+        "function": "pthread_rwlock_rdlock@@GLIBC_2.34",
+        "base_pct": 8.31,
+        "cur_pct": 11.19,
+        "delta_pct": 2.87
+      },
+      {
+        "function": "pthread_rwlock_unlock@GLIBC_2.2.5",
+        "base_pct": 10.56,
+        "cur_pct": 12.58,
+        "delta_pct": 2.01
+      },
+      {
+        "function": "mooncake::StorageUsageTracker::GetUsage() const",
+        "base_pct": 0.0,
+        "cur_pct": 1.26,
+        "delta_pct": 1.26
+      },
+      {
+        "function": "mooncake::MasterService::PutEnd(std::pair<unsigned long, unsigned long> const&, mooncake::ObjectM...",
+        "base_pct": 0.36,
+        "cur_pct": 0.88,
+        "delta_pct": 0.53
+      },
+      {
+        "function": "std::_Function_handler<void (mooncake::Replica&), mooncake::MasterService::PutEnd(std::pair<unsig...",
+        "base_pct": 0.0,
+        "cur_pct": 0.38,
+        "delta_pct": 0.38
+      },
+      {
+        "function": "sendmsg@@GLIBC_2.2.5",
+        "base_pct": 1.25,
+        "cur_pct": 1.49,
+        "delta_pct": 0.24
+      },
+      {
+        "function": "recv@@GLIBC_2.2.5",
+        "base_pct": 1.08,
+        "cur_pct": 1.26,
+        "delta_pct": 0.18
+      },
+      {
+        "function": "mooncake::MasterService::AllocateReplicas(std::string, std::allocator<char> > const&, unsigned lo...",
+        "base_pct": 0.0,
+        "cur_pct": 0.17,
+        "delta_pct": 0.17
+      },
+      {
+        "function": "epoll_wait@@GLIBC_2.3.2",
+        "base_pct": 0.95,
+        "cur_pct": 1.07,
+        "delta_pct": 0.12
+      },
+      {
+        "function": "mooncake::MasterService::PutStart(std::pair<unsigned long, unsigned long> const&, std::string, st...",
+        "base_pct": 0.0,
+        "cur_pct": 0.1,
+        "delta_pct": 0.1
+      },
+      {
+        "function": "mooncake::route::Guard<(mooncake::LockMode)0>::~Guard()",
+        "base_pct": 0.48,
+        "cur_pct": 0.57,
+        "delta_pct": 0.09
+      },
+      {
+        "function": "mooncake::MasterService::AllocateAndInsertMetadata(mooncake::MasterService::MetadataAccessorRW&, ...",
+        "base_pct": 0.0,
+        "cur_pct": 0.07,
+        "delta_pct": 0.07
+      }
+    ],
+    "top_decreases": [
+      {
+        "function": "[libc.so.6]",
+        "base_pct": 10.72,
+        "cur_pct": 9.37,
+        "delta_pct": -1.35
+      },
+      {
+        "function": "mooncake::MasterService::AllocateReplicas(std::string, std::allocator<char> > const&, unsigned lo...",
+        "base_pct": 1.33,
+        "cur_pct": 0.0,
+        "delta_pct": -1.33
+      },
+      {
+        "function": "std::__detail::_Node_iterator<std::pair<std::string, std::allocator<char> > const, mooncake::rout...",
+        "base_pct": 8.28,
+        "cur_pct": 7.13,
+        "delta_pct": -1.15
+      },
+      {
+        "function": "std::_Hash_bytes(void const*, unsigned long, unsigned long)@@CXXABI_1.3.5",
+        "base_pct": 5.5,
+        "cur_pct": 4.95,
+        "delta_pct": -0.56
+      },
+      {
+        "function": "std::_Function_handler<void (mooncake::Replica&), mooncake::MasterService::PutEnd(std::pair<unsig...",
+        "base_pct": 0.37,
+        "cur_pct": 0.0,
+        "delta_pct": -0.37
+      },
+      {
+        "function": "[libjemalloc.so.2]",
+        "base_pct": 3.88,
+        "cur_pct": 3.52,
+        "delta_pct": -0.36
+      },
+      {
+        "function": "mooncake::eviction::Evictor::Pass::RunEntry(mooncake::metadata::EvictionIndex::Entry const&, bool)",
+        "base_pct": 1.76,
+        "cur_pct": 1.42,
+        "delta_pct": -0.34
+      },
+      {
+        "function": "mooncake::MasterService::ReadReplicaList(mooncake::TenantId const&, std::string, std::allocator<c...",
+        "base_pct": 0.93,
+        "cur_pct": 0.66,
+        "delta_pct": -0.27
+      },
+      {
+        "function": "pthread_mutex_lock@@GLIBC_2.2.5",
+        "base_pct": 2.98,
+        "cur_pct": 2.75,
+        "delta_pct": -0.23
+      },
+      {
+        "function": "mooncake::MasterService::PrepareWriteStart(std::pair<unsigned long, unsigned long> const&, std::s...",
+        "base_pct": 3.19,
+        "cur_pct": 3.04,
+        "delta_pct": -0.15
+      }
+    ]
+  }
+}
