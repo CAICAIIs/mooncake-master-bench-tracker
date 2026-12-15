@@ -29,13 +29,19 @@ from scripts.perf_profiler import (
     render_diff_flamegraph_svg,
     symbolize_sampler_dir,
 )
-from scripts.plot_trends import _build_series_points, _select_tick_indices, generate_trend_charts
+from scripts.plot_trends import (
+    _build_series_points,
+    _filter_latest_scale_cohort,
+    _select_tick_indices,
+    generate_trend_charts,
+)
 from scripts.publish_github import (
     _iter_paginated,
     _validate_artifact_path,
     push_tracker_artifacts,
 )
 from scripts.render_report import (
+    _pp,
     render_archive_report,
     render_daily_comment,
     render_regression_alert,
@@ -1456,6 +1462,16 @@ class TestPipeline(unittest.TestCase):
             labels, pts = _build_series_points([r1, r2])
             self.assertEqual(len(labels), 2)
             self.assertEqual(len(pts), 2)
+
+            # Scale cohort filtering: switching amplify=2 -> amplify=200 must plot ONLY the 200M cohort
+            r_2m = _sample_run(verdict="pass", date="2026-12-13", base="aaaa111100000000", head="bbbb222200000000")
+            r_200m = _sample_run(verdict="pass", date="2026-12-14", base="bbbb222200000000", head="cccc333300000000")
+            r_200m["profiles"]["fast25-toolagent"]["amplify"] = 200
+            cohort = _filter_latest_scale_cohort([r_2m, r_200m])
+            self.assertEqual([c["date"] for c in cohort], ["2026-12-14"])
+            # Negative zero formatting guard (never emit "+-0.00pp")
+            self.assertEqual(_pp(-0.0), "+0.00pp")
+            self.assertEqual(_pp(-0.001), "+0.00pp")
 
         with tempfile.TemporaryDirectory() as td:
             hist = Path(td) / "history.jsonl"

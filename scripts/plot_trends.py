@@ -77,10 +77,49 @@ def _extract_side(p: dict[str, Any], prefix: str) -> dict[str, float]:
     }
 
 
+def _scale_signature(run_record: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """Return a hashable workload-scale signature from per-profile amplify settings."""
+    profiles = run_record.get("profiles") or {}
+    return tuple(sorted((name, p.get("amplify")) for name, p in profiles.items()))
+
+
+def _filter_latest_scale_cohort(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only the contiguous trailing cohort matching the latest run's scale
+    (profile amplify values) so scale transitions (e.g., 2M -> 200M keys) never
+    draw misleading 10x-100x cliffs across incomparable points.
+    """
+    if len(history) <= 1:
+        return history
+    latest_sig = _scale_signature(history[-1])
+    cohort: list[dict[str, Any]] = []
+    for row in reversed(history):
+        if _scale_signature(row) == latest_sig:
+            cohort.append(row)
+        else:
+            break
+    cohort.reverse()
+    return cohort
+
+
+def _format_scale_subtitle(latest_run: dict[str, Any]) -> str:
+    profiles = latest_run.get("profiles") or {}
+    amps = sorted({int(p["amplify"]) for p in profiles.values() if p.get("amplify") is not None})
+    if not amps:
+        return ""
+    max_amp = max(amps)
+    amp_str = "/".join(str(a) for a in amps)
+    if max_amp >= 150:
+        return f"200M-key scale, amplify={amp_str}"
+    if max_amp >= 80:
+        return f"100M-key scale, amplify={amp_str}"
+    return f"scale: amplify={amp_str}"
+
+
 def _build_series_points(history: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:
     """Always anchor on the first record's base point + every run's head point
-    so Day 1 -> Day 30 shares a consistent timeline without dropping Day 1 base.
+    within the latest scale cohort so charts never mix incompatible scales.
     """
+    history = _filter_latest_scale_cohort(history)
     if not history:
         return [], []
 
@@ -229,10 +268,12 @@ def _add_shared_legend(fig: Any, handles: list[Any], labels: list[str]) -> None:
 
 def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    history = load_history(history_path, max_points=30)
+    history = _filter_latest_scale_cohort(load_history(history_path, max_points=30))
     labels, points = _build_series_points(history)
     if not points:
         return {}
+    scale_note = _format_scale_subtitle(history[-1])
+    title_suffix = f" ({scale_note})" if scale_note else ""
 
     profile_names: list[str] = []
     for pt in points:
@@ -271,7 +312,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     _pad_ylim(ax2, [v for ys, _, _ in keys_series for v in ys])
     _annotate_endpoints(ax1, xs, ops_series, "{:,.0f}")
     _annotate_endpoints(ax2, xs, keys_series, "{:,.0f}")
-    fig.suptitle("Mooncake Master — Throughput Trend", fontsize=13.5, fontweight="bold", y=0.97)
+    fig.suptitle(f"Mooncake Master — Throughput Trend{title_suffix}", fontsize=13.5, fontweight="bold", y=0.97)
     _add_shared_legend(fig, handles, leg_labels)
     fig.subplots_adjust(left=0.07, right=0.96, top=0.84, bottom=0.22, wspace=0.26)
     tp_path = out_dir / "trend_throughput.png"
@@ -306,7 +347,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     _annotate_endpoints(ax1, xs, p99_s, "{:.2f}")
     _annotate_endpoints(ax2, xs, p50_s, "{:.2f}")
     _annotate_endpoints(ax3, xs, get99_s, "{:.2f}")
-    fig.suptitle("Mooncake Master — Latency Trend", fontsize=13.5, fontweight="bold", y=0.97)
+    fig.suptitle(f"Mooncake Master — Latency Trend{title_suffix}", fontsize=13.5, fontweight="bold", y=0.97)
     _add_shared_legend(fig, handles, leg_labels)
     fig.subplots_adjust(left=0.055, right=0.97, top=0.84, bottom=0.22, wspace=0.28)
     lat_path = out_dir / "trend_latency.png"
@@ -338,8 +379,8 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     _style_axis(ax1, "Memory Overhead per Key (Sync)", "Bytes / key", xs, labels, fmt_thousands=True)
     _style_axis(ax2, "Peak Master RSS", "RSS (GiB)", xs, labels)
     _style_axis(ax3, "Max Eviction Pass Latency", "Duration (ms)", xs, labels)
-    _pad_ylim(ax1, [v for ys, _, _ in bpk_s for v in ys], floor_zero=False)
-    _pad_ylim(ax2, [v for ys, _, _ in rss_s for v in ys], floor_zero=False)
+    _pad_ylim(ax1, [v for ys, _, _ in bpk_s for v in ys], floor_zero=True)
+    _pad_ylim(ax2, [v for ys, _, _ in rss_s for v in ys], floor_zero=True)
     if ev_s:
         _pad_ylim(ax3, [v for ys, _, _ in ev_s for v in ys])
         _annotate_endpoints(ax3, xs, ev_s, "{:.1f}")
@@ -347,7 +388,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
         ax3.text(0.5, 0.5, "N/A (no eviction)", ha="center", va="center", transform=ax3.transAxes, color="#6b7280")
     _annotate_endpoints(ax1, xs, bpk_s, "{:,.0f}")
     _annotate_endpoints(ax2, xs, rss_s, "{:.2f}")
-    fig.suptitle("Mooncake Master — Memory & Eviction Health Trend", fontsize=13.5, fontweight="bold", y=0.97)
+    fig.suptitle(f"Mooncake Master — Memory & Eviction Health Trend{title_suffix}", fontsize=13.5, fontweight="bold", y=0.97)
     _add_shared_legend(fig, handles, leg_labels)
     fig.subplots_adjust(left=0.06, right=0.97, top=0.84, bottom=0.22, wspace=0.28)
     mem_path = out_dir / "trend_memory_eviction.png"

@@ -81,7 +81,7 @@
 | Eviction | **2.44%** | 3.07% | -0.63pp |
 | Metrics & Observability | **2.20%** | 2.28% | -0.08pp |
 | Allocator & Placement | **2.01%** | 3.26% | -1.25pp |
-| Serialization (struct_pack) | **0.98%** | 0.98% | +-0.00pp |
+| Serialization (struct_pack) | **0.98%** | 0.98% | +0.00pp |
 
 #### Top 15 Leaf (Self) CPU Hotspots
 

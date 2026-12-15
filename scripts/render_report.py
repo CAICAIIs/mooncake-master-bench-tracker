@@ -29,6 +29,8 @@ VERDICT_ICON = {
 def _pct(val: float | None) -> str:
     if val is None:
         return "N/A"
+    if abs(val) < 0.005:
+        val = 0.0
     sign = "+" if val >= 0 else ""
     return f"{sign}{val:.2f}%"
 
@@ -36,6 +38,8 @@ def _pct(val: float | None) -> str:
 def _pp(val: float | None) -> str:
     if val is None:
         return "N/A"
+    if abs(val) < 0.005:
+        val = 0.0
     sign = "+" if val >= 0 else ""
     return f"{sign}{val:.2f}pp"
 
@@ -356,6 +360,12 @@ def render_tracking_issue_body(
     )
     marker = f"<!-- mooncake-bench-tracker:monthly:{month_str} -->"
 
+    scale_parts = [
+        f"`{n}` (`amplify={p['amplify']}`, {'eviction' if p.get('allow_eviction', True) else 'no-evict'})"
+        for n, p in latest_run.get("profiles", {}).items()
+    ]
+    scale_summary = ", ".join(scale_parts) if scale_parts else "N/A"
+
     lines = [
         marker,
         f"# Mooncake Master Automated Benchmark Tracker ({month_str})",
@@ -372,6 +382,7 @@ def render_tracking_issue_body(
         + (f" · [Latest Diff FlameGraph]({links['flamegraph_url']})" if links.get("flamegraph_url") else ""),
         "",
         "### Benchmark Methodology",
+        f"- **Scale**: {scale_summary}",
         f"- **Build**: `{latest_run['build_summary']}`",
         f"- **Host**: `{latest_run['host_summary']}`",
         f"- **Gate**: Noise-aware interleaved A/B (`runs={runs_per_profile}` per profile); confirmed regressions trigger independent re-verification and bounded `git bisect` across `mooncake-store/` commits.",
