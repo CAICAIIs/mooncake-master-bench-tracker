@@ -891,6 +891,10 @@ def run_ab_profile(
     return str(raw_verdict), baseline, current, gate
 
 
+def _lat_ms(rep: dict[str, Any], op: str, pct: str) -> float:
+    return round(float(rep.get(f"{op}_latency_us", {}).get(pct, 0.0)) / 1000.0, 3)
+
+
 def compute_orthogonal_speed(
     target_ops_per_sec: float,
     amplify: int,
@@ -1263,9 +1267,6 @@ def _extract_profile_summary(
     base_tel: dict[str, Any],
     cur_tel: dict[str, Any],
 ) -> dict[str, Any]:
-    def _lat_ms(rep: dict[str, Any], op: str, pct: str) -> float:
-        return round(float(rep.get(f"{op}_latency_us", {}).get(pct, 0.0)) / 1000.0, 3)
-
     b_ops = float(base.get("ops_per_second", 0.0))
     c_ops = float(cur.get("ops_per_second", 0.0))
     b_keys = float(base.get("keys_per_second", 0.0))

@@ -62,6 +62,7 @@ from scripts.run_daily import (
     extract_regressed_metrics,
     resolve_confirmation,
     run_ab_profile,
+    run_latency_2d_matrix,
     upsert_history_atomic,
     worst_verdict,
 )
@@ -1646,6 +1647,78 @@ class TestPipeline(unittest.TestCase):
             None,
         )
         self.assertIn("## 4. 2D Latency Matrix (Scale × Offered Load)", archive_md)
+
+        # End-to-end run_latency_2d_matrix() execution test (exercises _lat_ms + reuse + paced calls)
+        from unittest import mock
+
+        fake_art = mock.MagicMock()
+        bench_cfg_2d = {
+            "speed": 0,
+            "latency_2d": {
+                "enabled": True,
+                "profile": "fast25-toolagent",
+                "runs": 1,
+                "ops_per_clone_per_speed": 0.50,
+                "scales": [
+                    {"label": "64M", "amplify": 64, "segment_bytes": 21474836480, "eviction_high_watermark_ratio": 0.8, "allow_eviction": True},
+                    {"label": "200M", "amplify": 200, "segment_bytes": 21474836480, "eviction_high_watermark_ratio": 0.8, "allow_eviction": True},
+                ],
+                "loads": [
+                    {"label": "30k", "target_ops_per_sec": 30000},
+                    {"label": "Max", "target_ops_per_sec": 0},
+                ],
+            },
+        }
+        existing_main = {
+            "fast25-toolagent": {
+                "amplify": 200,
+                "allow_eviction": True,
+                "base_ops_per_sec": 110000.0,
+                "cur_ops_per_sec": 116000.0,
+                "base_keys_per_sec": 1700000.0,
+                "cur_keys_per_sec": 1800000.0,
+                "base_put_p50_ms": 2.1,
+                "cur_put_p50_ms": 2.0,
+                "base_put_p99_ms": 15.0,
+                "cur_put_p99_ms": 14.0,
+                "put_p99_delta_pct": -6.67,
+                "base_get_p50_ms": 0.9,
+                "cur_get_p50_ms": 0.85,
+                "base_get_p99_ms": 5.0,
+                "cur_get_p99_ms": 4.0,
+                "get_p99_delta_pct": -20.0,
+                "base_exist_p99_ms": 4.8,
+                "cur_exist_p99_ms": 3.9,
+            }
+        }
+        fake_rep = {
+            "completed_ops_per_second": 30500.0,
+            "keys_per_second": 480000.0,
+            "put_latency_us": {"p50": 210.0, "p99": 4100.0},
+            "get_latency_us": {"p50": 160.0, "p99": 900.0},
+            "exist_latency_us": {"p50": 150.0, "p99": 850.0},
+        }
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "scripts.run_daily.run_ab_profile", return_value=("pass", fake_rep, fake_rep, {"verdict": "pass"})
+        ) as m_ab, mock.patch("scripts.run_daily.pick_free_port_base", side_effect=lambda p, **kw: p):
+            res_2d = run_latency_2d_matrix(
+                base_art=fake_art,
+                head_art=fake_art,
+                bench_cfg=bench_cfg_2d,
+                base_short="d29059c0",
+                head_short="7472d4ea",
+                work_dir=Path(td),
+                base_port=21300,
+                existing_profile_summaries=existing_main,
+            )
+            self.assertIsNotNone(res_2d)
+            assert res_2d is not None
+            self.assertEqual(len(res_2d["cells"]), 4)
+            # (200M, Max) reused main gate, so run_ab_profile called only 3 times
+            self.assertEqual(m_ab.call_count, 3)
+            self.assertTrue(all(c["status"] == "ok" for c in res_2d["cells"]))
+            self.assertEqual(res_2d["cells"][0]["cur_put_p99_ms"], 4.1)
+            self.assertTrue(res_2d["cells"][-1]["reused_main_gate"])
 
 
 if __name__ == "__main__":
