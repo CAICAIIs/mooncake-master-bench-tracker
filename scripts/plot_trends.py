@@ -400,3 +400,268 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
         "latency": lat_path,
         "memory_eviction": mem_path,
     }
+
+
+def generate_latency_2d_charts(
+    latency_2d: dict[str, Any] | None,
+    out_dir: Path,
+) -> dict[str, Path]:
+    """Render two strictly separate 2D latency charts (Scale x Offered Load):
+    1) latency_2d_curves.png  — Faceted Throughput-Latency (hockey-stick) curves per Key Scale
+    2) latency_2d_heatmap.png — 2D Scale x Target Load heatmap colored by A/B latency delta %
+    """
+    if not latency_2d or not latency_2d.get("cells"):
+        return {}
+
+    scales: list[str] = list(latency_2d.get("scales") or [])
+    loads: list[str] = list(latency_2d.get("loads") or [])
+    cells: list[dict[str, Any]] = list(latency_2d.get("cells") or [])
+    if not scales or not loads:
+        return {}
+
+    cell_map: dict[tuple[str, str], dict[str, Any]] = {
+        (str(c["scale_label"]), str(c["load_label"])): c for c in cells
+    }
+    valid_cells = [c for c in cells if c.get("status") == "ok"]
+    if not valid_cells:
+        return {}
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    profile = str(latency_2d.get("profile", "fast25-toolagent"))
+    base_short = str(latency_2d.get("base_short", "base"))
+    head_short = str(latency_2d.get("head_short", "head"))
+
+    # ── Chart 1: Faceted Throughput-Latency Curves (2 rows: Put p99, Get p99; cols = scales) ──
+    n_scales = len(scales)
+    fig, axes = plt.subplots(
+        2,
+        n_scales,
+        figsize=(max(11.5, 4.8 * n_scales), 7.6),
+        dpi=150,
+        squeeze=False,
+    )
+
+    all_ops = [
+        v
+        for c in valid_cells
+        for v in (_as_float(c.get("base_ops_per_sec")), _as_float(c.get("cur_ops_per_sec")))
+        if math.isfinite(v) and v > 0
+    ]
+    xmax_k = (max(all_ops) / 1000.0 * 1.14) if all_ops else 140.0
+
+    row_specs = [
+        ("Put Tail Latency (p99)", "base_put_p99_ms", "cur_put_p99_ms", "Put p99 (ms)"),
+        ("Get Tail Latency (p99)", "base_get_p99_ms", "cur_get_p99_ms", "Get p99 (ms)"),
+    ]
+    handles: list[Any] = []
+    leg_labels: list[str] = []
+
+    for row_idx, (row_title, bk, ck, ylabel) in enumerate(row_specs):
+        row_vals = [
+            v
+            for c in valid_cells
+            for v in (_as_float(c.get(bk)), _as_float(c.get(ck)))
+            if math.isfinite(v) and v >= 0
+        ]
+        ymax = (max(row_vals) * 1.22) if row_vals else 10.0
+
+        for col_idx, slabel in enumerate(scales):
+            ax = axes[row_idx][col_idx]
+            base_pts: list[tuple[float, float]] = []
+            cur_pts: list[tuple[float, float]] = []
+            for llabel in loads:
+                c = cell_map.get((slabel, llabel))
+                if not c or c.get("status") != "ok":
+                    continue
+                bx = _as_float(c.get("base_ops_per_sec")) / 1000.0
+                by = _as_float(c.get(bk))
+                cx = _as_float(c.get("cur_ops_per_sec")) / 1000.0
+                cy = _as_float(c.get(ck))
+                if math.isfinite(bx) and math.isfinite(by):
+                    base_pts.append((bx, by))
+                if math.isfinite(cx) and math.isfinite(cy):
+                    cur_pts.append((cx, cy))
+
+            base_pts.sort(key=lambda t: t[0])
+            cur_pts.sort(key=lambda t: t[0])
+
+            if base_pts:
+                (ln_b,) = ax.plot(
+                    [p[0] for p in base_pts],
+                    [p[1] for p in base_pts],
+                    linestyle="--",
+                    marker="o",
+                    markersize=6.0,
+                    linewidth=2.0,
+                    color="#64748b",
+                    label=f"{base_short} (base)",
+                )
+                if not handles:
+                    handles.append(ln_b)
+                    leg_labels.append(f"{base_short} (base)")
+            if cur_pts:
+                (ln_c,) = ax.plot(
+                    [p[0] for p in cur_pts],
+                    [p[1] for p in cur_pts],
+                    linestyle="-",
+                    marker="s",
+                    markersize=6.5,
+                    linewidth=2.3,
+                    color="#2563eb",
+                    label=f"{head_short} (head)",
+                )
+                if len(handles) < 2:
+                    handles.append(ln_c)
+                    leg_labels.append(f"{head_short} (head)")
+                y_off = ymax * 0.045
+                for idx_pt, (cx, cy) in enumerate(cur_pts):
+                    fmt = f"{cy:.1f}" if cy >= 10 else f"{cy:.2f}"
+                    by_match = base_pts[idx_pt][1] if idx_pt < len(base_pts) else cy
+                    place_below = cy < by_match and (cy - y_off) > ymax * 0.06
+                    ax.annotate(
+                        fmt,
+                        xy=(cx, cy),
+                        xytext=(cx, cy - y_off if place_below else cy + y_off),
+                        fontsize=8.2,
+                        fontweight="bold",
+                        color="#1d4ed8",
+                        ha="center",
+                        va="top" if place_below else "bottom",
+                    )
+
+            title = f"{slabel} Keys — {row_title}" if row_idx == 0 else f"{slabel} Keys — {row_title}"
+            ax.set_title(title, fontsize=10.5, fontweight="bold", pad=8, color="#111827")
+            if col_idx == 0:
+                ax.set_ylabel(ylabel, fontsize=9.5, color="#374151")
+            if row_idx == 1:
+                ax.set_xlabel("Measured Throughput (k Ops/s)", fontsize=9.2, color="#374151")
+            ax.set_xlim(0.0, xmax_k)
+            ax.set_ylim(0.0, ymax)
+            ax.grid(True, linestyle="--", alpha=0.35, color="#9ca3af")
+            ax.set_axisbelow(True)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.spines["left"].set_color("#9ca3af")
+            ax.spines["bottom"].set_color("#9ca3af")
+
+    fig.suptitle(
+        f"Mooncake Master — 2D Latency vs Offered Load ({profile}: {base_short} → {head_short})",
+        fontsize=13.0,
+        fontweight="bold",
+        y=0.97,
+    )
+    if handles:
+        _add_shared_legend(fig, handles, leg_labels)
+    fig.subplots_adjust(left=0.065, right=0.975, top=0.88, bottom=0.14, wspace=0.22, hspace=0.32)
+    curves_path = out_dir / "latency_2d_curves.png"
+    fig.savefig(curves_path)
+    plt.close(fig)
+
+    # ── Chart 2: 2D Scale x Target Load Heatmap (Put p99 & Get p99) ──
+    import numpy as np
+
+    fig, (ax_put, ax_get) = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=150)
+    cmap = plt.get_cmap("RdYlGn_r").with_extremes(bad="#e5e7eb")
+
+    heat_specs = [
+        (ax_put, "Put p99 Latency (Scale × Target Load)", "cur_put_p99_ms", "put_p99_delta_pct"),
+        (ax_get, "Get p99 Latency (Scale × Target Load)", "cur_get_p99_ms", "get_p99_delta_pct"),
+    ]
+    im_ref = None
+    for ax, title, val_k, delta_k in heat_specs:
+        mat = np.full((len(scales), len(loads)), np.nan, dtype=float)
+        for r_i, slabel in enumerate(scales):
+            for c_i, llabel in enumerate(loads):
+                c = cell_map.get((slabel, llabel))
+                if c and c.get("status") == "ok":
+                    d = _as_float(c.get(delta_k))
+                    if math.isfinite(d):
+                        mat[r_i, c_i] = d
+
+        im = ax.imshow(mat, cmap=cmap, vmin=-25.0, vmax=25.0, aspect="auto")
+        im_ref = im
+        ax.set_title(title, fontsize=11.0, fontweight="bold", pad=10, color="#111827")
+        ax.set_xticks(range(len(loads)))
+        ax.set_xticklabels(
+            [f"{lbl}\n(unpaced)" if lbl.lower() == "max" else f"{lbl} Ops/s" for lbl in loads],
+            fontsize=9.0,
+        )
+        ax.set_yticks(range(len(scales)))
+        ax.set_yticklabels([f"{s} Keys" for s in scales], fontsize=9.5, fontweight="bold")
+        ax.set_xlabel("Target Offered Load", fontsize=9.5, color="#374151", labelpad=8)
+        if ax is ax_put:
+            ax.set_ylabel("Key Scale", fontsize=9.5, color="#374151")
+
+        # Subtle white cell gridlines
+        ax.set_xticks(np.arange(-0.5, len(loads), 1), minor=True)
+        ax.set_yticks(np.arange(-0.5, len(scales), 1), minor=True)
+        ax.grid(which="minor", color="#ffffff", linestyle="-", linewidth=2.0)
+        ax.tick_params(which="minor", bottom=False, left=False)
+
+        for r_i, slabel in enumerate(scales):
+            for c_i, llabel in enumerate(loads):
+                c = cell_map.get((slabel, llabel))
+                if not c or c.get("status") != "ok":
+                    ax.text(c_i, r_i, "N/A", ha="center", va="center", fontsize=9.5, color="#6b7280")
+                    continue
+                cur_ms = _as_float(c.get(val_k))
+                delta = _as_float(c.get(delta_k))
+                cur_ops = _as_float(c.get("cur_ops_per_sec"))
+                if not math.isfinite(cur_ms):
+                    ax.text(c_i, r_i, "N/A", ha="center", va="center", fontsize=9.5, color="#6b7280")
+                    continue
+                d_disp = 0.0 if (not math.isfinite(delta) or abs(delta) < 0.05) else delta
+                d_str = f"{d_disp:+.1f}%" if math.isfinite(delta) else "N/A"
+                ops_str = f"{cur_ops / 1000.0:.0f}k/s" if math.isfinite(cur_ops) else ""
+                fg = "#ffffff" if (math.isfinite(delta) and abs(min(max(delta, -25.0), 25.0)) >= 16.0) else "#111827"
+                sub_fg = "#f3f4f6" if fg == "#ffffff" else "#374151"
+                ax.text(
+                    c_i,
+                    r_i - 0.16,
+                    f"{cur_ms:.2f} ms",
+                    ha="center",
+                    va="center",
+                    fontsize=10.5,
+                    fontweight="bold",
+                    color=fg,
+                )
+                ax.text(
+                    c_i,
+                    r_i + 0.11,
+                    f"({d_str})",
+                    ha="center",
+                    va="center",
+                    fontsize=9.0,
+                    fontweight="bold",
+                    color=fg,
+                )
+                if ops_str:
+                    ax.text(
+                        c_i,
+                        r_i + 0.34,
+                        ops_str,
+                        ha="center",
+                        va="center",
+                        fontsize=7.8,
+                        color=sub_fg,
+                    )
+
+    fig.suptitle(
+        f"Mooncake Master — 2D Scale × Load Latency Matrix ({profile}: {base_short} → {head_short})",
+        fontsize=13.0,
+        fontweight="bold",
+        y=0.97,
+    )
+    fig.subplots_adjust(left=0.085, right=0.89, top=0.82, bottom=0.18, wspace=0.22)
+    if im_ref is not None:
+        cbar_ax = fig.add_axes([0.91, 0.18, 0.018, 0.64])
+        cbar = fig.colorbar(im_ref, cax=cbar_ax)
+        cbar.set_label("A/B Latency Δ% (green = faster, red = slower)", fontsize=9.0, color="#374151")
+    heatmap_path = out_dir / "latency_2d_heatmap.png"
+    fig.savefig(heatmap_path)
+    plt.close(fig)
+
+    return {
+        "latency_2d_curves": curves_path,
+        "latency_2d_heatmap": heatmap_path,
+    }

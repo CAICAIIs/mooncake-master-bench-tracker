@@ -33,6 +33,7 @@ from scripts.plot_trends import (
     _build_series_points,
     _filter_latest_scale_cohort,
     _select_tick_indices,
+    generate_latency_2d_charts,
     generate_trend_charts,
 )
 from scripts.publish_github import (
@@ -57,6 +58,7 @@ from scripts.run_daily import (
     _reap_tracked_masters,
     _terminate_process_group,
     bisect_regression,
+    compute_orthogonal_speed,
     extract_regressed_metrics,
     resolve_confirmation,
     run_ab_profile,
@@ -1547,6 +1549,103 @@ class TestPipeline(unittest.TestCase):
         self.assertIn("<!-- mooncake-bench-tracker:daily:2026-12-12 -->", comment)
         self.assertIn("<!-- mooncake-bench-tracker:monthly:2026-12 -->", body)
         self.assertIn("Historical Trend Charts", arch)
+
+    def test_latency_2d_orthogonal_speed_charts_and_reports(self) -> None:
+        # Verify orthogonal speed calculation: amplify * speed * 0.50 ~= target_ops
+        self.assertEqual(compute_orthogonal_speed(0, 200, 0.50), 0)
+        self.assertEqual(compute_orthogonal_speed(30000, 64, 0.50), 938)
+        self.assertEqual(compute_orthogonal_speed(30000, 128, 0.50), 469)
+        self.assertEqual(compute_orthogonal_speed(30000, 200, 0.50), 300)
+        self.assertEqual(compute_orthogonal_speed(90000, 200, 0.50), 900)
+
+        scales = [("64M", 64), ("128M", 128), ("200M", 200)]
+        loads = [("30k", 30000), ("60k", 60000), ("90k", 90000), ("Max", 0)]
+        cells = []
+        for s_idx, (slabel, amp) in enumerate(scales):
+            for l_idx, (llabel, target) in enumerate(loads):
+                spd = compute_orthogonal_speed(target, amp, 0.50)
+                if slabel == "128M" and llabel == "90k":
+                    # Simulate one invalid cell to verify graceful N/A handling
+                    cells.append(
+                        {
+                            "scale_label": slabel,
+                            "amplify": amp,
+                            "load_label": llabel,
+                            "target_ops_per_sec": target,
+                            "speed": spd,
+                            "status": "invalid",
+                        }
+                    )
+                    continue
+                ops = float(target) if target > 0 else 118000.0
+                base_put99 = 3.5 + s_idx * 1.4 + l_idx * 2.3
+                cur_put99 = base_put99 * (0.91 if l_idx < 3 else 0.94)
+                base_get99 = 0.8 + s_idx * 0.5 + l_idx * 0.7
+                cur_get99 = base_get99 * 0.88
+                cells.append(
+                    {
+                        "scale_label": slabel,
+                        "amplify": amp,
+                        "load_label": llabel,
+                        "target_ops_per_sec": target,
+                        "speed": spd,
+                        "status": "ok",
+                        "base_ops_per_sec": ops,
+                        "cur_ops_per_sec": ops * 1.02,
+                        "base_put_p50_ms": 0.25 + l_idx * 0.2,
+                        "cur_put_p50_ms": 0.23 + l_idx * 0.18,
+                        "base_put_p99_ms": base_put99,
+                        "cur_put_p99_ms": cur_put99,
+                        "put_p99_delta_pct": round((cur_put99 - base_put99) / base_put99 * 100.0, 2),
+                        "base_get_p50_ms": 0.16 + l_idx * 0.1,
+                        "cur_get_p50_ms": 0.15 + l_idx * 0.09,
+                        "base_get_p99_ms": base_get99,
+                        "cur_get_p99_ms": cur_get99,
+                        "get_p99_delta_pct": round((cur_get99 - base_get99) / base_get99 * 100.0, 2),
+                    }
+                )
+        lat2d = {
+            "profile": "fast25-toolagent",
+            "base_short": "d29059c0",
+            "head_short": "7472d4ea",
+            "runs_per_cell": 1,
+            "ops_per_clone_per_speed": 0.50,
+            "scales": [s for s, _ in scales],
+            "loads": [l for l, _ in loads],
+            "cells": cells,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            c2d = generate_latency_2d_charts(lat2d, Path(td))
+            self.assertEqual(set(c2d.keys()), {"latency_2d_curves", "latency_2d_heatmap"})
+            for p in c2d.values():
+                self.assertGreater(p.stat().st_size, 5000)
+
+        run_with_2d = _sample_run(verdict="pass")
+        run_with_2d["latency_2d"] = lat2d
+        links = {
+            "report_url": "https://example.com/REPORT.md",
+            "chart_throughput": "https://example.com/tp.png",
+            "chart_latency": "https://example.com/lat.png",
+            "chart_memory_eviction": "https://example.com/mem.png",
+            "chart_latency_2d_curves": "https://example.com/lat2d_curves.png",
+            "chart_latency_2d_heatmap": "https://example.com/lat2d_heatmap.png",
+        }
+        issue_body = render_tracking_issue_body("2026-12", run_with_2d, [run_with_2d], links)
+        self.assertIn("## Trend Charts (200M-Key Saturation Baseline)", issue_body)
+        self.assertIn("## 2D Latency Matrix (Scale × Offered Load)", issue_body)
+        self.assertIn("https://example.com/lat2d_curves.png", issue_body)
+        self.assertIn("https://example.com/lat2d_heatmap.png", issue_body)
+        self.assertNotIn("+-0.00", issue_body)
+        comment_md = render_daily_comment(run_with_2d, deterministic_triage(run_with_2d), None, links)
+        self.assertIn("2D Latency Matrix Table", comment_md)
+        archive_md = render_archive_report(
+            run_with_2d,
+            deterministic_triage(run_with_2d),
+            None,
+            {"latency_2d_curves": "charts/latency_2d_curves.png", "latency_2d_heatmap": "charts/latency_2d_heatmap.png"},
+            None,
+        )
+        self.assertIn("## 4. 2D Latency Matrix (Scale × Offered Load)", archive_md)
 
 
 if __name__ == "__main__":

@@ -223,6 +223,48 @@ def _profiling_section(
     )
 
 
+def _latency_2d_section(
+    latency_2d: dict[str, Any] | None,
+    collapsible: bool = True,
+) -> str:
+    if not latency_2d or not latency_2d.get("cells"):
+        return ""
+    profile = latency_2d.get("profile", "fast25-toolagent")
+    scales = latency_2d.get("scales") or []
+    loads = latency_2d.get("loads") or []
+    rows = [
+        f"Orthogonal sweep on `{profile}` across **Key Scale** (`{' / '.join(scales)}`) "
+        f"× **Target Offered Load** (`{' / '.join(loads)}`). "
+        "Lower scale bound is `64M` (`64` clones ≥ `64` Master RPC threads) and `--speed` is scaled "
+        "inversely with `amplify` so Scale and Offered QPS stay decoupled.",
+        "",
+        "| Key Scale | Target Load | `--speed` | Measured Ops/s (base → cur) | Put p50 / p99 ms (cur, Δp99) | Get p50 / p99 ms (cur, Δp99) |",
+        "| :--- | :---: | :---: | :--- | :--- | :--- |",
+    ]
+    for c in latency_2d["cells"]:
+        slabel = c.get("scale_label", "?")
+        llabel = c.get("load_label", "?")
+        spd = c.get("speed", 0)
+        if c.get("status") != "ok":
+            rows.append(f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | INVALID | N/A | N/A |")
+            continue
+        b_ops = _num(c.get("base_ops_per_sec"), "{:,.0f}")
+        c_ops = _num(c.get("cur_ops_per_sec"), "{:,.0f}")
+        put_s = f"{_num(c.get('cur_put_p50_ms'), '{:.2f}')} / {_num(c.get('cur_put_p99_ms'), '{:.2f}')} ({_pct(c.get('put_p99_delta_pct'))})"
+        get_s = f"{_num(c.get('cur_get_p50_ms'), '{:.2f}')} / {_num(c.get('cur_get_p99_ms'), '{:.2f}')} ({_pct(c.get('get_p99_delta_pct'))})"
+        rows.append(
+            f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | "
+            f"{b_ops} → {c_ops} | {put_s} | {get_s} |"
+        )
+    body = "\n".join(rows)
+    if not collapsible:
+        return body
+    return (
+        f"<details>\n<summary><strong>2D Latency Matrix Table — Scale × Offered Load ({profile})</strong></summary>\n\n"
+        f"{body}\n\n</details>"
+    )
+
+
 def render_daily_comment(
     run_record: dict[str, Any],
     triage_md: str,
@@ -266,6 +308,10 @@ def render_daily_comment(
     )
     if prof_sec:
         header.extend(["", prof_sec])
+
+    lat2d_sec = _latency_2d_section(run_record.get("latency_2d"), collapsible=True)
+    if lat2d_sec:
+        header.extend(["", lat2d_sec])
 
     if run_record.get("all_commits"):
         c_lines = [
@@ -329,6 +375,15 @@ def render_archive_report(
 
     lines.extend(["## 3. Per-Profile A/B Metrics", "", _ab_tables(run_record["profiles"]), ""])
 
+    lat2d = run_record.get("latency_2d")
+    if lat2d and lat2d.get("cells"):
+        lines.extend(["## 4. 2D Latency Matrix (Scale × Offered Load)", ""])
+        if chart_rel_paths.get("latency_2d_curves"):
+            lines.extend([f"![2D Latency vs Offered Load]({chart_rel_paths['latency_2d_curves']})", ""])
+        if chart_rel_paths.get("latency_2d_heatmap"):
+            lines.extend([f"![2D Scale x Load Heatmap]({chart_rel_paths['latency_2d_heatmap']})", ""])
+        lines.extend([_latency_2d_section(lat2d, collapsible=False), ""])
+
     prof_sec = _profiling_section(
         profiling,
         run_record.get("perf_profile", "fast25-toolagent"),
@@ -336,7 +391,8 @@ def render_archive_report(
         collapsible=False,
     )
     if prof_sec:
-        lines.extend(["## 4. CPU Profiling & Diff FlameGraph", "", prof_sec, ""])
+        sec_no = 5 if (lat2d and lat2d.get("cells")) else 4
+        lines.extend([f"## {sec_no}. CPU Profiling & Diff FlameGraph", "", prof_sec, ""])
 
     return "\n".join(lines) + "\n"
 
@@ -388,7 +444,7 @@ def render_tracking_issue_body(
         f"- **Gate**: Noise-aware interleaved A/B (`runs={runs_per_profile}` per profile); confirmed regressions trigger independent re-verification and bounded `git bisect` across `mooncake-store/` commits.",
         "- **Issue Hygiene**: Scheduled reports are posted as comments below this rolling monthly issue; standalone alert issues are opened only on confirmed regressions.",
         "",
-        "## Trend Charts",
+        "## Trend Charts (200M-Key Saturation Baseline)",
         "",
     ]
 
@@ -398,6 +454,22 @@ def render_tracking_issue_body(
         lines.extend(["### Latency (`Put p99`, `Put p50` & `Get p99`)", f"![Latency Trend]({links['chart_latency']})", ""])
     if links.get("chart_memory_eviction"):
         lines.extend(["### Memory & Eviction Health (`B/key`, `Peak RSS`, `Eviction Max`)", f"![Memory & Eviction Health]({links['chart_memory_eviction']})", ""])
+
+    lat2d = latest_run.get("latency_2d")
+    if lat2d and lat2d.get("cells") and (links.get("chart_latency_2d_curves") or links.get("chart_latency_2d_heatmap")):
+        lines.extend(
+            [
+                "## 2D Latency Matrix (Scale × Offered Load)",
+                "",
+                "> Kept strictly separate from the 200M saturation trend charts above so different test standards are never mixed on the same plot.",
+                "",
+            ]
+        )
+        if links.get("chart_latency_2d_curves"):
+            lines.extend(["### Throughput–Latency Curves by Key Scale", f"![2D Latency vs Offered Load]({links['chart_latency_2d_curves']})", ""])
+        if links.get("chart_latency_2d_heatmap"):
+            lines.extend(["### Scale × Target Load Latency Heatmap (`Put p99` & `Get p99`)", f"![2D Scale x Load Heatmap]({links['chart_latency_2d_heatmap']})", ""])
+        lines.extend([_latency_2d_section(lat2d, collapsible=True), ""])
 
     lines.extend(["## Latest Snapshot", "", _ab_tables(latest_run["profiles"]), ""])
 

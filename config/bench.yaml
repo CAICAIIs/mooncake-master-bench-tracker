@@ -62,7 +62,8 @@ benchmark:
   rpc_timeout_ms: 60000
   runner_timeout_sec: 14400
   bench_timeout_sec: 3600
-  base_port: 51100
+  # Keep RPC (21100+) and metrics (22100+) ports strictly below Linux's ephemeral range (32768-60999).
+  base_port: 21100
   runs: 3
   confirm_regression: true
   auto_bisect: true
@@ -97,6 +98,41 @@ benchmark:
       segment_bytes: 68719476736       # 64 GiB/clone -> ~200.7M resident keys, zero eviction
       eviction_high_watermark_ratio: 1.0
       allow_eviction: false
+
+  # Orthogonal 2D Latency Matrix (Key Scale x Target Offered Load), plotted separately from
+  # the 200M saturation trend charts so different test standards are never mixed on one chart.
+  # Scale lower bound is 64M (64 clones >= 64 rpc_threads) to avoid client-concurrency starvation,
+  # and --speed is scaled inversely with amplify (amplify * speed * ops_per_clone_per_speed ~= target QPS).
+  latency_2d:
+    enabled: true
+    profile: fast25-toolagent
+    runs: 1
+    ops_per_clone_per_speed: 0.50
+    scales:
+      - label: "64M"
+        amplify: 64
+        segment_bytes: 21474836480
+        eviction_high_watermark_ratio: 0.80
+        allow_eviction: true
+      - label: "128M"
+        amplify: 128
+        segment_bytes: 21474836480
+        eviction_high_watermark_ratio: 0.80
+        allow_eviction: true
+      - label: "200M"
+        amplify: 200
+        segment_bytes: 21474836480
+        eviction_high_watermark_ratio: 0.80
+        allow_eviction: true
+    loads:
+      - label: "30k"
+        target_ops_per_sec: 30000
+      - label: "60k"
+        target_ops_per_sec: 60000
+      - label: "90k"
+        target_ops_per_sec: 90000
+      - label: "Max"
+        target_ops_per_sec: 0
 
 issue:
   enabled: true

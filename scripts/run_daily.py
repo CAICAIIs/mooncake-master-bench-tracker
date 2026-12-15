@@ -57,7 +57,11 @@ from scripts.perf_profiler import (  # noqa: E402
     run_observed_pass,
     symbolize_sampler_dir,
 )
-from scripts.plot_trends import generate_trend_charts, load_history  # noqa: E402
+from scripts.plot_trends import (  # noqa: E402
+    generate_latency_2d_charts,
+    generate_trend_charts,
+    load_history,
+)
 from scripts.publish_github import (  # noqa: E402
     ensure_github_pages,
     load_github_token,
@@ -726,6 +730,7 @@ def run_ab_profile(
     base_port: int,
     runs_override: int | None = None,
     runner_timeout: int | None = None,
+    speed_override: int | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run upstream master_trace_runner.py for one profile and strictly validate
     verdict enum and exit-code parity. Holds continuous signal protection across
@@ -779,6 +784,7 @@ def run_ab_profile(
         "numactl",
     }
 
+    eff_speed = int(speed_override) if speed_override is not None else int(bench_cfg["speed"])
     cmd = [
         sys.executable,
         str(head_art.runner_script),
@@ -791,7 +797,7 @@ def run_ab_profile(
         f"--model={profile_cfg['name']}",
         f"--seed={bench_cfg['seed']}",
         f"--amplify={profile_cfg['amplify']}",
-        f"--speed={bench_cfg['speed']}",
+        f"--speed={eff_speed}",
         f"--clone-spread-us={bench_cfg['clone_spread_us']}",
         f"--segment-bytes={profile_cfg['segment_bytes']}",
         f"--rpc-timeout-ms={bench_cfg['rpc_timeout_ms']}",
@@ -801,12 +807,14 @@ def run_ab_profile(
         f"--runs={runs}",
         f"--base-port={base_port}",
         f"--current-port={base_port + 1}",
+        f"--base-metrics-port={base_port + 1000}",
+        f"--current-metrics-port={base_port + 1001}",
         "--stop-timeout=15",
         f"--bench-timeout={int(bench_cfg.get('bench_timeout_sec', 3600))}",
         "--allow-eviction" if profile_cfg["allow_eviction"] else "--no-allow-eviction",
     ]
     print(
-        f"[bench] A/B {profile_cfg['name']} (amplify={profile_cfg['amplify']}, runs={runs}, ports={base_port}/{base_port+1})",
+        f"[bench] A/B {profile_cfg['name']} (amplify={profile_cfg['amplify']}, speed={eff_speed}, runs={runs}, ports={base_port}/{base_port+1})",
         flush=True,
     )
 
@@ -881,6 +889,195 @@ def run_ab_profile(
     ):
         return "invalid", baseline, current, gate
     return str(raw_verdict), baseline, current, gate
+
+
+def compute_orthogonal_speed(
+    target_ops_per_sec: float,
+    amplify: int,
+    ops_per_clone_per_speed: float,
+) -> int:
+    """Compute --speed inversely with amplify so aggregate offered load
+    (amplify * speed * ops_per_clone_per_speed) stays aligned across Key Scales.
+    target_ops_per_sec <= 0 selects unpaced saturation (speed=0).
+    """
+    if target_ops_per_sec <= 0:
+        return 0
+    if amplify <= 0 or ops_per_clone_per_speed <= 0:
+        raise ValueError("amplify and ops_per_clone_per_speed must be positive")
+    return max(1, int(round(target_ops_per_sec / (amplify * ops_per_clone_per_speed))))
+
+
+def run_latency_2d_matrix(
+    base_art: BuildArtifact,
+    head_art: BuildArtifact,
+    bench_cfg: dict[str, Any],
+    base_short: str,
+    head_short: str,
+    work_dir: Path,
+    base_port: int,
+    existing_profile_summaries: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Run an orthogonal 2D Latency Matrix (Key Scale x Target Offered Load).
+    Reuses an already-completed main-gate summary for any exact matching
+    (profile, amplify, speed=0) cell so the 2D matrix and main table stay 100% consistent.
+    """
+    lat_cfg = bench_cfg.get("latency_2d") or {}
+    if not lat_cfg.get("enabled", False):
+        return None
+    scales_cfg = list(lat_cfg.get("scales") or [])
+    loads_cfg = list(lat_cfg.get("loads") or [])
+    if not scales_cfg or not loads_cfg:
+        return None
+
+    profile_name = str(lat_cfg.get("profile", "fast25-toolagent"))
+    runs = int(lat_cfg.get("runs", 1))
+    ops_per_clone_per_speed = float(lat_cfg.get("ops_per_clone_per_speed", 0.50))
+    existing = (existing_profile_summaries or {}).get(profile_name)
+
+    cells: list[dict[str, Any]] = []
+    port_cursor = base_port
+
+    for sc in scales_cfg:
+        slabel = str(sc["label"])
+        amp = int(sc["amplify"])
+        pcfg = {
+            "name": profile_name,
+            "amplify": amp,
+            "segment_bytes": int(sc["segment_bytes"]),
+            "eviction_high_watermark_ratio": float(sc["eviction_high_watermark_ratio"]),
+            "allow_eviction": bool(sc.get("allow_eviction", True)),
+        }
+        for ld in loads_cfg:
+            llabel = str(ld["label"])
+            target_ops = float(ld.get("target_ops_per_sec", 0))
+            spd = compute_orthogonal_speed(target_ops, amp, ops_per_clone_per_speed)
+
+            if (
+                spd == 0
+                and int(bench_cfg.get("speed", 0)) == 0
+                and existing
+                and int(existing.get("amplify", -1)) == amp
+                and bool(existing.get("allow_eviction", True)) == pcfg["allow_eviction"]
+            ):
+                print(
+                    f"[2d] reusing main A/B gate result for ({slabel}, {llabel}, speed=0)",
+                    flush=True,
+                )
+                cells.append(
+                    {
+                        "scale_label": slabel,
+                        "amplify": amp,
+                        "load_label": llabel,
+                        "target_ops_per_sec": int(target_ops),
+                        "speed": 0,
+                        "status": "ok",
+                        "reused_main_gate": True,
+                        "base_ops_per_sec": existing.get("base_ops_per_sec"),
+                        "cur_ops_per_sec": existing.get("cur_ops_per_sec"),
+                        "base_keys_per_sec": existing.get("base_keys_per_sec"),
+                        "cur_keys_per_sec": existing.get("cur_keys_per_sec"),
+                        "base_put_p50_ms": existing.get("base_put_p50_ms"),
+                        "cur_put_p50_ms": existing.get("cur_put_p50_ms"),
+                        "base_put_p99_ms": existing.get("base_put_p99_ms"),
+                        "cur_put_p99_ms": existing.get("cur_put_p99_ms"),
+                        "put_p99_delta_pct": existing.get("put_p99_delta_pct"),
+                        "base_get_p50_ms": existing.get("base_get_p50_ms"),
+                        "cur_get_p50_ms": existing.get("cur_get_p50_ms"),
+                        "base_get_p99_ms": existing.get("base_get_p99_ms"),
+                        "cur_get_p99_ms": existing.get("cur_get_p99_ms"),
+                        "get_p99_delta_pct": existing.get("get_p99_delta_pct"),
+                        "base_exist_p99_ms": existing.get("base_exist_p99_ms"),
+                        "cur_exist_p99_ms": existing.get("cur_exist_p99_ms"),
+                    }
+                )
+                continue
+
+            c_port = pick_free_port_base(port_cursor, count=2, metrics_offset=1000)
+            port_cursor = c_port + 4
+            cell_dir = work_dir / f"{slabel}_{llabel}_spd{spd}"
+            print(
+                f"[2d] running cell ({slabel}, target={llabel}, amplify={amp}, speed={spd}, runs={runs})...",
+                flush=True,
+            )
+            try:
+                verdict, b_json, c_json, _ = run_ab_profile(
+                    base_art=base_art,
+                    head_art=head_art,
+                    profile_cfg=pcfg,
+                    bench_cfg=bench_cfg,
+                    out_dir=cell_dir,
+                    base_port=c_port,
+                    runs_override=runs,
+                    speed_override=spd,
+                )
+            except Exception as exc:
+                print(f"[2d] warning: cell ({slabel}, {llabel}) failed: {exc}", flush=True)
+                verdict, b_json, c_json = "invalid", {}, {}
+
+            if verdict == "invalid" or not b_json or not c_json:
+                print(
+                    f"[2d] warning: cell ({slabel}, {llabel}) returned INVALID; marking N/A",
+                    flush=True,
+                )
+                cells.append(
+                    {
+                        "scale_label": slabel,
+                        "amplify": amp,
+                        "load_label": llabel,
+                        "target_ops_per_sec": int(target_ops),
+                        "speed": spd,
+                        "status": "invalid",
+                    }
+                )
+                continue
+
+            b_ops = float(b_json.get("completed_ops_per_second", b_json.get("ops_per_second", 0.0)))
+            c_ops = float(c_json.get("completed_ops_per_second", c_json.get("ops_per_second", 0.0)))
+            b_keys = float(b_json.get("keys_per_second", 0.0))
+            c_keys = float(c_json.get("keys_per_second", 0.0))
+            b_put50, c_put50 = _lat_ms(b_json, "put", "p50"), _lat_ms(c_json, "put", "p50")
+            b_put99, c_put99 = _lat_ms(b_json, "put", "p99"), _lat_ms(c_json, "put", "p99")
+            b_get50, c_get50 = _lat_ms(b_json, "get", "p50"), _lat_ms(c_json, "get", "p50")
+            b_get99, c_get99 = _lat_ms(b_json, "get", "p99"), _lat_ms(c_json, "get", "p99")
+            b_ex99, c_ex99 = _lat_ms(b_json, "exist", "p99"), _lat_ms(c_json, "exist", "p99")
+            cells.append(
+                {
+                    "scale_label": slabel,
+                    "amplify": amp,
+                    "load_label": llabel,
+                    "target_ops_per_sec": int(target_ops),
+                    "speed": spd,
+                    "status": "ok",
+                    "reused_main_gate": False,
+                    "base_ops_per_sec": round(b_ops, 2),
+                    "cur_ops_per_sec": round(c_ops, 2),
+                    "base_keys_per_sec": round(b_keys, 1),
+                    "cur_keys_per_sec": round(c_keys, 1),
+                    "base_put_p50_ms": b_put50,
+                    "cur_put_p50_ms": c_put50,
+                    "base_put_p99_ms": b_put99,
+                    "cur_put_p99_ms": c_put99,
+                    "put_p99_delta_pct": pct_delta(b_put99, c_put99),
+                    "base_get_p50_ms": b_get50,
+                    "cur_get_p50_ms": c_get50,
+                    "base_get_p99_ms": b_get99,
+                    "cur_get_p99_ms": c_get99,
+                    "get_p99_delta_pct": pct_delta(b_get99, c_get99),
+                    "base_exist_p99_ms": b_ex99,
+                    "cur_exist_p99_ms": c_ex99,
+                }
+            )
+
+    return {
+        "profile": profile_name,
+        "base_short": base_short,
+        "head_short": head_short,
+        "runs_per_cell": runs,
+        "ops_per_clone_per_speed": ops_per_clone_per_speed,
+        "scales": [str(sc["label"]) for sc in scales_cfg],
+        "loads": [str(ld["label"]) for ld in loads_cfg],
+        "cells": cells,
+    }
 
 
 def bisect_regression(
@@ -1170,6 +1367,7 @@ def main() -> int:
     parser.add_argument("--no-issue", action="store_true", help="Publish tracker artifacts, skip upstream issue")
     parser.add_argument("--target-issue-repo", default=None, help="Override repo for GitHub Issue publishing")
     parser.add_argument("--smoke", action="store_true", help="Isolated 1-profile smoke check; never mutates formal history or publishes")
+    parser.add_argument("--skip-latency-2d", action="store_true", help="Skip the orthogonal 2D (Scale x Load) latency matrix sweep")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -1439,6 +1637,23 @@ def main() -> int:
     else:
         base_folded, cur_folded = None, None
 
+    latency_2d_data: dict[str, Any] | None = None
+    if not args.smoke and not args.skip_latency_2d and (bench_cfg.get("latency_2d") or {}).get("enabled", False):
+        try:
+            latency_2d_data = run_latency_2d_matrix(
+                base_art=base_art,
+                head_art=head_art,
+                bench_cfg=bench_cfg,
+                base_short=base_short,
+                head_short=head_short,
+                work_dir=run_work_dir / "latency-2d",
+                base_port=base_port + 200,
+                existing_profile_summaries=profile_summaries,
+            )
+        except Exception as exc:
+            print(f"[2d] warning: 2D latency matrix failed ({exc}); continuing without 2D charts", flush=True)
+            latency_2d_data = None
+
     overall = worst_verdict(verdicts)
     elapsed = round(time.monotonic() - t_start, 1)
 
@@ -1528,6 +1743,7 @@ def main() -> int:
         "host_summary": host_summary(cfg),
         "perf_profile": perf_profile,
         "profiles": profile_summaries,
+        "latency_2d": latency_2d_data,
         "bisect": bisect_result,
         "triage_source": triage_source,
         "report_rel_path": report_rel_path,
@@ -1545,6 +1761,8 @@ def main() -> int:
     updated_history = upsert_history_atomic(staged_history_path, run_record)
 
     charts = generate_trend_charts(staged_history_path, charts_dir)
+    if latency_2d_data:
+        charts.update(generate_latency_2d_charts(latency_2d_data, charts_dir))
 
     pages_base = cfg["tracker"]["pages_base_url"].rstrip("/")
     flamegraph_url = f"{pages_base}/{flamegraph_rel_docs}" if flamegraph_rel_docs else None
