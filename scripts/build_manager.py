@@ -396,10 +396,15 @@ class BuildManager:
         )
         return m.group(1) if m else ""
 
-    def ensure_built(self, sha: str, require_bench: bool = True) -> BuildArtifact:
+    def ensure_built(self, sha: str, require_bench: bool = True, *, timeline: bool = False) -> BuildArtifact:
         sha = self.resolve_rev(sha)
         short = sha[:9]
         fp = self.build_fingerprint()
+        if timeline:
+            from scripts import timeline_probe
+
+            digest = hashlib.sha256(Path(timeline_probe.__file__).read_bytes()).hexdigest()
+            fp += "-timeline-" + digest[:12]
         bcfg = self.cfg["build"]
         entry = self.cache_dir / f"{sha}-{fp}"
         master_bin = entry / "mooncake_master"
@@ -461,6 +466,8 @@ class BuildManager:
 
         staging = self.cache_dir / f".tmp-{short}-{fp}-{os.getpid()}"
         try:
+            if timeline:
+                timeline_probe.instrument(wt_path)
             env = sanitized_subprocess_env(
                 {
                     "CCACHE_DIR": str(self.ccache_dir),

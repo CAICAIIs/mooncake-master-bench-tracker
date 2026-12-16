@@ -249,7 +249,7 @@ def scrape_prometheus_metrics(metrics_port: int) -> dict[str, float] | None:
     return out
 
 
-_GLOG_TS_RE = re.compile(r"^[IWEF](\d{4})\s+(\d{2}:\d{2}:\d{2}\.\d{6})")
+_GLOG_TS_RE = re.compile(r"^[IWEF](?:\d{4})?(\d{4})\s+(\d{2}:\d{2}:\d{2}\.\d{6})")
 _EVICT_RESULT_RE = re.compile(
     r"\[EVICT-RESULT\]\s+evicted_count=(\d+),\s+eviction_base=(\d+),\s+"
     r"actual_evict_ratio=([0-9.eE+-]+),\s+visited=(\d+),\s+moved=(\d+),\s+"
@@ -271,7 +271,9 @@ def _parse_glog_ts(line: str, year: int) -> tuple[float, int] | None:
         return None
 
 
-def parse_eviction_log(log_path: Path, base_year: int | None = None) -> dict[str, Any]:
+def parse_eviction_log(
+    log_path: Path, base_year: int | None = None, *, intervals: list | None = None
+) -> dict[str, Any]:
     """Parse [EVICT-TRIGGER] -> [EVICT-RESULT] durations and scan stats,
     correctly handling midnight, leap day (02/29), and year rollover (12/31 -> 01/01).
     """
@@ -329,6 +331,8 @@ def parse_eviction_log(log_path: Path, base_year: int | None = None) -> dict[str
                 dur = (ts - start_ts) * 1000.0
                 if dur < 3_600_000.0:
                     durations_ms.append(dur)
+                    if intervals is not None:
+                        intervals.append((start_ts, ts, evicted, visited))
             start_ts = None
 
     return {
@@ -400,6 +404,7 @@ def run_observed_pass(
     sampler_so: Path | None = None,
     amplify_override: int | None = None,
     bench_timeout: int | None = None,
+    timeline: bool = False,
 ) -> dict[str, Any]:
     """Run one standalone Master + bench pass to collect synchronized RSS/key-count
     telemetry, /metrics, eviction logs, OR (when sampler_so is set) 99Hz SIGPROF stacks.
@@ -464,6 +469,8 @@ def run_observed_pass(
     # Store synchronized (rss_bytes, hwm_bytes, key_count, alloc_bytes, cap_bytes, alloc_fail, partial_alloc)
     snapshots: list[tuple[int, int, int, int, int, int, int]] = []
     run_year = datetime.now().year
+    points = []
+    next_thp = 0.0
 
     with open(master_log, "w", encoding="utf-8") as mlog:
         mproc = subprocess.Popen(
@@ -475,6 +482,7 @@ def run_observed_pass(
         )
 
     def _capture_snapshot() -> None:
+        nonlocal next_thp
         rss, hwm = parse_proc_status_rss(mproc.pid)
         metrics = scrape_prometheus_metrics(metrics_port)
         if metrics is None:
@@ -485,6 +493,21 @@ def run_observed_pass(
         af = int(metrics.get("master_put_start_alloc_failures_total", 0.0))
         pa = int(metrics.get("master_put_start_partial_allocations_total", 0.0))
         snapshots.append((rss, hwm, keys, alloc, cap, af, pa))
+        if timeline:
+            point = {"time": time.time(), "rss_bytes": rss or None, "keys": metrics.get("master_key_count"),
+                     "growth": metrics.get("tracker_slot_growth_total")}
+            if time.monotonic() >= next_thp:
+                # smaps_rollup walks page tables. Limit it to the diagnostic run.
+                try:
+                    with open(f"/proc/{mproc.pid}/smaps_rollup") as smaps:
+                        for line in smaps:
+                            if line.startswith("AnonHugePages:"):
+                                point["thp_bytes"] = int(line.split()[1]) * 1024
+                                break
+                except (OSError, ValueError, IndexError):
+                    pass
+                next_thp = time.monotonic() + 1
+            points.append(point)
 
     def _poll_loop() -> None:
         while not stop_poll.is_set():
@@ -511,6 +534,8 @@ def run_observed_pass(
         # Stop polling thread FIRST to eliminate any race with final snapshot.
         stop_poll.set()
         poll_thread.join(timeout=5.0)
+        if poll_thread.is_alive():
+            raise RuntimeError("telemetry sampler did not stop before final snapshot")
         if mproc.poll() is None:
             _capture_snapshot()
 
@@ -550,7 +575,8 @@ def run_observed_pass(
                     pass
                 mproc.wait(timeout=60)
 
-    evict = parse_eviction_log(master_log, base_year=run_year)
+    intervals = [] if timeline else None
+    evict = parse_eviction_log(master_log, base_year=run_year, intervals=intervals)
     if snapshots:
         peak_rss = max(s[0] for s in snapshots)
         peak_hwm = max(s[1] for s in snapshots)
@@ -584,6 +610,10 @@ def run_observed_pass(
     }
     if result_file.is_file():
         summary["bench_result"] = json.loads(result_file.read_text(encoding="utf-8"))
+    if timeline:
+        from scripts.timeline import align
+
+        summary["timeline"] = align(summary["bench_result"], points, intervals)
     if sampler_so is not None and (sampler_dir / "samples.bin").is_file():
         summary["sampler_dir"] = str(sampler_dir)
     (out_dir / "telemetry.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

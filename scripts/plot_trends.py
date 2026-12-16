@@ -545,7 +545,7 @@ def generate_latency_2d_charts(
             ax.spines["bottom"].set_color("#9ca3af")
 
     fig.suptitle(
-        f"Mooncake Master — 2D Latency vs Offered Load ({profile}: {base_short} → {head_short})",
+        f"Mooncake Master — 2D Latency vs Measured Throughput ({profile}: {base_short} → {head_short})",
         fontsize=13.0,
         fontweight="bold",
         y=0.97,
@@ -567,13 +567,28 @@ def generate_latency_2d_charts(
         (ax_put, "Put p99 Latency (Scale × Target Load)", "cur_put_p99_ms", "put_p99_delta_pct"),
         (ax_get, "Get p99 Latency (Scale × Target Load)", "cur_get_p99_ms", "get_p99_delta_pct"),
     ]
+    def heat_label(cell: dict[str, Any], delta_key: str) -> str:
+        if cell.get("off_target"):
+            return "off target"
+        if "paired_p99" not in cell:  # Historical reports predate paired runs.
+            return ""
+        op = delta_key.split("_")[0]
+        bounds = cell["paired_p99"].get(op, {}).get("ci95_pct")
+        if not bounds:
+            return "no CI"
+        lo, hi = bounds
+        delta = _as_float(cell.get(delta_key))
+        if (lo > 0 and delta > 0) or (hi < 0 and delta < 0):
+            return ""
+        return "uncertain"
+
     im_ref = None
     for ax, title, val_k, delta_k in heat_specs:
         mat = np.full((len(scales), len(loads)), np.nan, dtype=float)
         for r_i, slabel in enumerate(scales):
             for c_i, llabel in enumerate(loads):
                 c = cell_map.get((slabel, llabel))
-                if c and c.get("status") == "ok":
+                if c and c.get("status") == "ok" and not heat_label(c, delta_k):
                     d = _as_float(c.get(delta_k))
                     if math.isfinite(d):
                         mat[r_i, c_i] = d
@@ -614,6 +629,9 @@ def generate_latency_2d_charts(
                 d_str = f"{d_disp:+.1f}%" if math.isfinite(delta) else "N/A"
                 ops_str = f"{cur_ops / 1000.0:.0f}k/s" if math.isfinite(cur_ops) else ""
                 fg = "#ffffff" if (math.isfinite(delta) and abs(min(max(delta, -25.0), 25.0)) >= 16.0) else "#111827"
+                if label := heat_label(c, delta_k):
+                    d_str = label
+                    fg = "#111827"
                 sub_fg = "#f3f4f6" if fg == "#ffffff" else "#374151"
                 ax.text(
                     c_i,

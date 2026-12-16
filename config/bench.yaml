@@ -74,6 +74,8 @@ benchmark:
   # Profile selected for the independent post-gate CPU profiling & Diff FlameGraph pass.
   # Uses the profile's own amplify so RSS / B/key stay strictly comparable across all profiles.
   perf_profile: fast25-toolagent
+  # One extra instrumented head replay per profile after the A/B suite.
+  timeline_profiles: [fast25-toolagent, qwen3.5-9b-coldfill]
   # Core daily 200M-key profile matrix (~1.5-2h total on 180-core / 1.9 TiB host).
   # - Eviction profiles: amplify=200 (200M total keys, 20 GiB/clone @ 0.80 watermark -> ~140M resident, ~120-130 GiB RSS).
   # - Cold-fill profile: amplify=187 (200.7M resident keys, 64 GiB/clone, zero eviction -> ~185 GiB RSS).
@@ -106,8 +108,10 @@ benchmark:
   latency_2d:
     enabled: true
     profile: fast25-toolagent
-    runs: 1
-    ops_per_clone_per_speed: 0.50
+    runs: 3  # Alternating A/B pairs per matrix cell.
+    # ToolAgent seed 42, 2026-12-15 30k cells: median of measured ops/s / (amplify * speed).
+    ops_per_clone_per_speed: 0.632
+    target_tolerance_pct: 5.0
     scales:
       - label: "64M"
         amplify: 64

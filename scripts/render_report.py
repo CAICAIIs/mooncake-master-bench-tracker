@@ -233,28 +233,54 @@ def _latency_2d_section(
     scales = latency_2d.get("scales") or []
     loads = latency_2d.get("loads") or []
     rows = [
-        f"Orthogonal sweep on `{profile}` across **Key Scale** (`{' / '.join(scales)}`) "
-        f"× **Target Offered Load** (`{' / '.join(loads)}`). "
-        "Lower scale bound is `64M` (`64` clones ≥ `64` Master RPC threads) and `--speed` is scaled "
-        "inversely with `amplify` so Scale and Offered QPS stay decoupled.",
+        f"`{profile}` runs at {', '.join(scales)} keys and {', '.join(loads)} target loads. "
+        "Both builds use the same replay speed. Max runs unpaced.",
         "",
-        "| Key Scale | Target Load | `--speed` | Measured Ops/s (base → cur) | Put p50 / p99 ms (cur, Δp99) | Get p50 / p99 ms (cur, Δp99) |",
-        "| :--- | :---: | :---: | :--- | :--- | :--- |",
+        "| Key Scale | Target | `--speed` | Measured Ops/s (base → cur) | Error vs target (base → cur) | Put p50 / p99 ms (cur, Δp99) | Get p50 / p99 ms (cur, Δp99) |",
+        "| :--- | :---: | :---: | :--- | :--- | :--- | :--- |",
     ]
+    if "target_tolerance_pct" in latency_2d:
+        rows[0] += (
+            f" **Off target** means attempted ops/s differed from the target by more than "
+            f"{latency_2d['target_tolerance_pct']:g}% in any run. Gray cells keep the measured latency."
+        )
+    paired = any("paired_p99" in c for c in latency_2d["cells"])
+    if paired:
+        rows[0] += (
+            f" Each cell uses {latency_2d['runs_per_cell']} A/B pairs. "
+            "Latencies are medians across runs. The second line shows the mean paired P99 change "
+            "and its approximate 95% t interval. An interval spanning zero leaves the direction uncertain."
+        )
     for c in latency_2d["cells"]:
         slabel = c.get("scale_label", "?")
         llabel = c.get("load_label", "?")
         spd = c.get("speed", 0)
         if c.get("status") != "ok":
-            rows.append(f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | INVALID | N/A | N/A |")
+            rows.append(f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | INVALID | N/A | N/A | N/A |")
             continue
         b_ops = _num(c.get("base_ops_per_sec"), "{:,.0f}")
         c_ops = _num(c.get("cur_ops_per_sec"), "{:,.0f}")
+        error = "—"
+        if c.get("base_target_error_pct") is not None:
+            error = f"{_pct(c['base_target_error_pct'])} → {_pct(c['cur_target_error_pct'])}"
+            if c.get("off_target"):
+                error += " **Off target**"
+                if "worst_target_error_pct" in c:
+                    error += f" (worst {_pct(c['worst_target_error_pct'])})"
         put_s = f"{_num(c.get('cur_put_p50_ms'), '{:.2f}')} / {_num(c.get('cur_put_p99_ms'), '{:.2f}')} ({_pct(c.get('put_p99_delta_pct'))})"
         get_s = f"{_num(c.get('cur_get_p50_ms'), '{:.2f}')} / {_num(c.get('cur_get_p99_ms'), '{:.2f}')} ({_pct(c.get('get_p99_delta_pct'))})"
+        if paired:
+            def interval(op: str) -> str:
+                stats = c.get("paired_p99", {}).get(op, {})
+                if "ci95_pct" not in stats:
+                    return "<br>CI unavailable"
+                lo, hi = stats["ci95_pct"]
+                return f"<br>{_pct(stats['mean_pct'])} [{_pct(lo)}, {_pct(hi)}]"
+            put_s += interval("put")
+            get_s += interval("get")
         rows.append(
             f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | "
-            f"{b_ops} → {c_ops} | {put_s} | {get_s} |"
+            f"{b_ops} → {c_ops} | {error} | {put_s} | {get_s} |"
         )
     body = "\n".join(rows)
     if not collapsible:
@@ -339,6 +365,7 @@ def render_archive_report(
     profiling: dict[str, Any] | None,
     chart_rel_paths: dict[str, str],
     flamegraph_url: str | None,
+    timelines: dict[str, Any] | None = None,
 ) -> str:
     v = run_record["overall_verdict"]
     icon = VERDICT_ICON.get(v, "")
@@ -393,6 +420,25 @@ def render_archive_report(
     if prof_sec:
         sec_no = 5 if (lat2d and lat2d.get("cells")) else 4
         lines.extend([f"## {sec_no}. CPU Profiling & Diff FlameGraph", "", prof_sec, ""])
+
+    if timelines:
+        lines.extend(["## Diagnostic timelines", "",
+                      "The headline compares the highest one-second P99 with the median of that operation’s "
+                      "one-second P99s in the same diagnostic replay. Event overlap does not establish cause. "
+                      "[Window counts and observations](summary.json) are under `timelines`.", ""])
+        for name, data in timelines.items():
+            chart = chart_rel_paths.get(f"timeline-{name}")
+            if chart:
+                lines.extend([f"![{name} timeline]({chart})", ""])
+                detail = chart_rel_paths.get(f"timeline-detail-{name}")
+                if detail:
+                    lines.extend(["<details>", f"<summary>{name} · Memory, resident keys and growth counts</summary>",
+                                  "", f"![{name} diagnostic details]({detail})", "", "</details>", ""])
+                elif data.get("detail_failed"):
+                    lines.extend(["Detailed chart unavailable. See the raw observations above.", ""])
+            else:
+                reason = "chart_failed" if data.get("chart_failed") else data["status"]
+                lines.extend([f"`{name}` timeline unavailable (`{reason}`).", ""])
 
     return "\n".join(lines) + "\n"
 

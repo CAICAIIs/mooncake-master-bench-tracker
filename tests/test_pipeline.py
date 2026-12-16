@@ -42,6 +42,7 @@ from scripts.publish_github import (
     push_tracker_artifacts,
 )
 from scripts.render_report import (
+    _latency_2d_section,
     _pp,
     render_archive_report,
     render_daily_comment,
@@ -51,6 +52,7 @@ from scripts.render_report import (
 from scripts.run_daily import (
     _defer_termination_signals,
     _make_exec_wrapper,
+    _paired_p99,
     _pgrp_alive,
     _pid_alive,
     _read_git_blob_bytes,
@@ -196,14 +198,17 @@ class TestPipeline(unittest.TestCase):
         # Leap day 2024-02-28 23:59:59.900 -> 2024-02-29 00:00:00.100 (200 ms)
         sample_leap = "\n".join(
             [
-                "I0228 23:59:59.900000 1234 master_service.cpp:10539] [EVICT-TRIGGER] memory_ratio=0.90",
+                "I20240228 23:59:59.900000 1234 master_service.cpp:10539] [EVICT-TRIGGER] memory_ratio=0.90",
                 "I0229 00:00:00.100000 1234 report_observers.cpp:51] [EVICT-RESULT] evicted_count=4000, eviction_base=100000, actual_evict_ratio=0.04, visited=8000, moved=2000, busy=0, lease_active=100, scanned_slots=8200, scan_waves=1, workers=4",
             ]
         )
         with tempfile.TemporaryDirectory() as td:
             p1 = Path(td) / "rollover.log"
             p1.write_text(sample_rollover, encoding="utf-8")
-            res1 = parse_eviction_log(p1, base_year=2026)
+            intervals = []
+            res1 = parse_eviction_log(p1, base_year=2026, intervals=intervals)
+            self.assertEqual(intervals[0][2:], (5000, 7500))
+            self.assertAlmostEqual(intervals[0][1] - intervals[0][0], 0.2, places=5)
             self.assertEqual(res1["evict_passes"], 1)
             self.assertAlmostEqual(res1["evict_pass_max_ms"], 200.0, places=1)
             self.assertAlmostEqual(res1["scan_ratio_avg"], 1.5, places=2)
@@ -1547,9 +1552,47 @@ class TestPipeline(unittest.TestCase):
         comment = render_daily_comment(pass_run, triage, None, links)
         body = render_tracking_issue_body("2026-12", pass_run, [pass_run], links)
         arch = render_archive_report(pass_run, triage, None, {"throughput": "charts/tp.png"}, links["flamegraph_url"])
+        diagnostic = render_archive_report(
+            pass_run, triage, None,
+            {"timeline-tool": "summary.png", "timeline-detail-tool": "detail.png"},
+            None, timelines={"tool": {"status": "ok"}},
+        )
+        self.assertIn("![tool timeline](summary.png)", diagnostic)
+        self.assertIn("![tool diagnostic details](detail.png)", diagnostic.split("<summary>tool ·")[1])
         self.assertIn("<!-- mooncake-bench-tracker:daily:2026-12-12 -->", comment)
         self.assertIn("<!-- mooncake-bench-tracker:monthly:2026-12 -->", body)
         self.assertIn("Historical Trend Charts", arch)
+
+    def test_latency_2d_paired_p99(self) -> None:
+        base = {"runs_put_p99_us": [100, 200, 300]}
+        cur = {"runs_put_p99_us": [109, 220, 333]}
+        stats = _paired_p99(base, cur, 3)["put"]
+        self.assertEqual(stats["changes_pct"], [9, 10, 11])
+        self.assertAlmostEqual(stats["mean_pct"], 10)
+        lo, hi = stats["ci95_pct"]
+        self.assertAlmostEqual(lo, 7.51586, places=4)
+        self.assertAlmostEqual(hi, 12.48414, places=4)
+        self.assertNotIn("ci95_pct", _paired_p99(base, base, 3)["put"])
+        for bad in ([], [109, 220], [109, 0, 333], [109, float("nan"), 333]):
+            self.assertEqual(_paired_p99(base, {"runs_put_p99_us": bad}, 3), {})
+        one = {"runs_get_p99_us": [123]}
+        self.assertNotIn("ci95_pct", _paired_p99(one, one, 1)["get"])
+
+    def test_latency_2d_calibration(self) -> None:
+        import yaml
+
+        cfg = yaml.safe_load((Path(__file__).parents[1] / "config/bench.yaml").read_text())
+        matrix = cfg["benchmark"]["latency_2d"]
+        factor = matrix["ops_per_clone_per_speed"]
+        # Project from independent 60k cells, using the factor fitted at 30k.
+        for amp, old_speed, measured in [(64, 1875, 76965), (128, 938, 75804), (200, 600, 75798)]:
+            speed = compute_orthogonal_speed(60000, amp, factor)
+            self.assertAlmostEqual(measured * speed / old_speed, 60000, delta=1200)
+        for bad in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                compute_orthogonal_speed(bad, 200, factor)
+            with self.assertRaises(ValueError):
+                compute_orthogonal_speed(30000, 200, bad)
 
     def test_latency_2d_orthogonal_speed_charts_and_reports(self) -> None:
         # Verify orthogonal speed calculation: amplify * speed * 0.50 ~= target_ops
@@ -1657,7 +1700,7 @@ class TestPipeline(unittest.TestCase):
             "latency_2d": {
                 "enabled": True,
                 "profile": "fast25-toolagent",
-                "runs": 1,
+                "runs": 3,
                 "ops_per_clone_per_speed": 0.50,
                 "scales": [
                     {"label": "64M", "amplify": 64, "segment_bytes": 21474836480, "eviction_high_watermark_ratio": 0.8, "allow_eviction": True},
@@ -1672,6 +1715,10 @@ class TestPipeline(unittest.TestCase):
         existing_main = {
             "fast25-toolagent": {
                 "amplify": 200,
+                "segment_bytes": 21474836480,
+                "eviction_high_watermark_ratio": 0.8,
+                "runs": 3,
+                "paired_p99": {"put": {"mean_pct": -6, "ci95_pct": [-8, -4]}},
                 "allow_eviction": True,
                 "base_ops_per_sec": 110000.0,
                 "cur_ops_per_sec": 116000.0,
@@ -1692,14 +1739,24 @@ class TestPipeline(unittest.TestCase):
             }
         }
         fake_rep = {
-            "completed_ops_per_second": 30500.0,
+            "runs": 3,
+            "runs_put_p99_us": [4000, 4100, 4200],
+            "runs_get_p99_us": [900, 900, 900],
+            "completed_ops_per_second": 29500.0,
+            "ops_per_second": 31500.0,
+            "runs_ops_per_second": [31000, 31500, 31500],
+            "missed_deadlines": 42,
             "keys_per_second": 480000.0,
             "put_latency_us": {"p50": 210.0, "p99": 4100.0},
             "get_latency_us": {"p50": 160.0, "p99": 900.0},
             "exist_latency_us": {"p50": 150.0, "p99": 850.0},
         }
         with tempfile.TemporaryDirectory() as td, mock.patch(
-            "scripts.run_daily.run_ab_profile", return_value=("pass", fake_rep, fake_rep, {"verdict": "pass"})
+            "scripts.run_daily.run_ab_profile", side_effect=[
+                ("pass", fake_rep, dict(fake_rep, ops_per_second=30000, runs_ops_per_second=[29900, 30000, 37911]), {}),
+                ("pass", fake_rep, dict(fake_rep, runs_get_p99_us=[810, 900, 990]), {}),
+                ("pass", dict(fake_rep, ops_per_second=28500, runs_ops_per_second=[28500, 28500, 29000]), fake_rep, {}),
+            ]
         ) as m_ab, mock.patch("scripts.run_daily.pick_free_port_base", side_effect=lambda p, **kw: p):
             res_2d = run_latency_2d_matrix(
                 base_art=fake_art,
@@ -1716,9 +1773,30 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(len(res_2d["cells"]), 4)
             # (200M, Max) reused main gate, so run_ab_profile called only 3 times
             self.assertEqual(m_ab.call_count, 3)
+            self.assertTrue(all(call.kwargs["runs_override"] == 3 for call in m_ab.call_args_list))
             self.assertTrue(all(c["status"] == "ok" for c in res_2d["cells"]))
             self.assertEqual(res_2d["cells"][0]["cur_put_p99_ms"], 4.1)
-            self.assertTrue(res_2d["cells"][-1]["reused_main_gate"])
+            off, unpaced, boundary, reused = res_2d["cells"]
+            self.assertTrue(reused["reused_main_gate"])
+            self.assertTrue(off["off_target"])
+            self.assertEqual(off["cur_target_error_pct"], 0)
+            self.assertEqual(off["worst_target_error_pct"], 26.37)
+            self.assertEqual(off["base_ops_per_sec"], 31500)
+            self.assertEqual(off["cur_missed_deadlines"], 42)
+            self.assertIsNone(unpaced["base_target_error_pct"])
+            self.assertFalse(unpaced["off_target"])
+            self.assertFalse(boundary["off_target"])
+            table = _latency_2d_section(res_2d, collapsible=False)
+            self.assertIn("3 A/B pairs", table)
+            self.assertIn("-6.00% [-8.00%, -4.00%]", table)
+            self.assertIn("+0.00% [-24.84%, +24.84%]", table)
+            self.assertIn("CI unavailable", table)
+            self.assertIn("+5.00% → +0.00% **Off target** (worst +26.37%)", table)
+            self.assertIn("-5.00% → +5.00% |", table)
+            generate_latency_2d_charts(res_2d, Path(td))
+            bench_cfg_2d["latency_2d"]["runs"] = 2
+            with self.assertRaisesRegex(ValueError, "positive odd"):
+                run_latency_2d_matrix(fake_art, fake_art, bench_cfg_2d, "a", "b", Path(td), 21300)
 
 
 if __name__ == "__main__":

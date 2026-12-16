@@ -21,12 +21,14 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import platform
 import shlex
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -900,15 +902,76 @@ def compute_orthogonal_speed(
     amplify: int,
     ops_per_clone_per_speed: float,
 ) -> int:
-    """Compute --speed inversely with amplify so aggregate offered load
-    (amplify * speed * ops_per_clone_per_speed) stays aligned across Key Scales.
-    target_ops_per_sec <= 0 selects unpaced saturation (speed=0).
-    """
-    if target_ops_per_sec <= 0:
-        return 0
-    if amplify <= 0 or ops_per_clone_per_speed <= 0:
+    """Estimate the replay multiplier. Only an explicit zero selects Max."""
+    if not math.isfinite(target_ops_per_sec) or target_ops_per_sec < 0:
+        raise ValueError("target_ops_per_sec must be finite and nonnegative")
+    if amplify <= 0 or not math.isfinite(ops_per_clone_per_speed) or ops_per_clone_per_speed <= 0:
         raise ValueError("amplify and ops_per_clone_per_speed must be positive")
+    if target_ops_per_sec == 0:
+        return 0
     return max(1, int(round(target_ops_per_sec / (amplify * ops_per_clone_per_speed))))
+
+
+def run_timelines(builder, head_sha: str, bench_cfg: dict, work_dir: Path, base_port: int) -> dict:
+    """Keep probe binaries and measurements out of all gate and profiling runs."""
+    names = bench_cfg.get("timeline_profiles", [])
+    if not names:
+        return {}
+    profiles = {p["name"]: p for p in bench_cfg["profiles"]}
+    if not isinstance(names, list) or any(
+        not isinstance(n, str) or n not in profiles or Path(n).name != n or n in ("", ".", "..")
+        for n in names
+    ):
+        raise ValueError("timeline_profiles must list existing benchmark profile names")
+    timelines = {}
+    try:
+        art = builder.ensure_built(head_sha, timeline=True)
+    except Exception as exc:
+        print(f"[timeline] diagnostic build unavailable: {exc}", flush=True)
+        return {name: {"status": "build_failed"} for name in names}
+    for name in names:
+        try:
+            port = pick_free_port_base(base_port, count=1, metrics_offset=1000)
+            result = run_observed_pass(
+                master_bin=art.master_bin, bench_bin=art.bench_bin, profile_dir=art.profile_dir,
+                profile_cfg=profiles[name], bench_cfg=bench_cfg, out_dir=work_dir / name,
+                rpc_port=port, metrics_port=port + 1000, timeline=True,
+            )
+            timelines[name] = {"status": "ok", "fingerprint": art.fingerprint, **result["timeline"]}
+        except Exception as exc:
+            print(f"[timeline] {name} unavailable: {exc}", flush=True)
+            timelines[name] = {"status": "replay_failed"}
+    return timelines
+
+
+def _valid_samples(values: Any, runs: int) -> bool:
+    return (
+        isinstance(values, list) and len(values) == runs
+        and all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in values)
+    )
+
+
+def _paired_p99(base: dict, cur: dict, runs: int) -> dict[str, Any]:
+    """Pair by runner index. Each observation is one run, never one RPC."""
+    # Two-sided Student t(0.975, runs - 1), rounded up. The runner requires
+    # odd counts. For larger samples use the conservative 10-df bound.
+    critical = {3: 4.302653, 5: 2.776446, 7: 2.446912, 9: 2.306005, 11: 2.228139}
+    result = {}
+    for op in ("put", "get"):
+        key = f"runs_{op}_p99_us"
+        a, b = base.get(key), cur.get(key)
+        if not (_valid_samples(a, runs) and _valid_samples(b, runs)):
+            continue
+        changes = [100 * (y - x) / x for x, y in zip(a, b)]
+        result[op] = {"changes_pct": changes}
+        if runs < 3 or runs % 2 == 0:
+            continue
+        mean = statistics.mean(changes)
+        margin = critical[min(runs, 11)] * statistics.stdev(changes) / math.sqrt(runs)
+        # A constant sample gives no estimate of run-to-run noise.
+        if margin > 0:
+            result[op].update(mean_pct=mean, ci95_pct=[mean - margin, mean + margin])
+    return result
 
 
 def run_latency_2d_matrix(
@@ -934,8 +997,13 @@ def run_latency_2d_matrix(
         return None
 
     profile_name = str(lat_cfg.get("profile", "fast25-toolagent"))
-    runs = int(lat_cfg.get("runs", 1))
-    ops_per_clone_per_speed = float(lat_cfg.get("ops_per_clone_per_speed", 0.50))
+    runs = lat_cfg.get("runs", 3)
+    if type(runs) is not int or runs < 1 or runs % 2 == 0:
+        raise ValueError("latency_2d.runs must be a positive odd integer")
+    ops_per_clone_per_speed = float(lat_cfg["ops_per_clone_per_speed"])
+    tolerance = float(lat_cfg.get("target_tolerance_pct", 5.0))
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("target_tolerance_pct must be finite and nonnegative")
     existing = (existing_profile_summaries or {}).get(profile_name)
 
     cells: list[dict[str, Any]] = []
@@ -953,13 +1021,16 @@ def run_latency_2d_matrix(
         }
         for ld in loads_cfg:
             llabel = str(ld["label"])
-            target_ops = float(ld.get("target_ops_per_sec", 0))
+            target_ops = float(ld["target_ops_per_sec"])
             spd = compute_orthogonal_speed(target_ops, amp, ops_per_clone_per_speed)
 
             if (
                 spd == 0
                 and int(bench_cfg.get("speed", 0)) == 0
                 and existing
+                and existing.get("runs") == runs
+                and existing.get("segment_bytes") == pcfg["segment_bytes"]
+                and existing.get("eviction_high_watermark_ratio") == pcfg["eviction_high_watermark_ratio"]
                 and int(existing.get("amplify", -1)) == amp
                 and bool(existing.get("allow_eviction", True)) == pcfg["allow_eviction"]
             ):
@@ -976,6 +1047,7 @@ def run_latency_2d_matrix(
                         "speed": 0,
                         "status": "ok",
                         "reused_main_gate": True,
+                        "paired_p99": existing.get("paired_p99", {}),
                         "base_ops_per_sec": existing.get("base_ops_per_sec"),
                         "cur_ops_per_sec": existing.get("cur_ops_per_sec"),
                         "base_keys_per_sec": existing.get("base_keys_per_sec"),
@@ -1018,7 +1090,13 @@ def run_latency_2d_matrix(
                 print(f"[2d] warning: cell ({slabel}, {llabel}) failed: {exc}", flush=True)
                 verdict, b_json, c_json = "invalid", {}, {}
 
-            if verdict == "invalid" or not b_json or not c_json:
+            if verdict == "invalid" or not all(
+                result and result.get("runs", 1) == runs
+                and _valid_samples(result.get("runs_ops_per_second", [result.get("ops_per_second")]), runs)
+                and isinstance(result.get("ops_per_second"), (int, float))
+                and math.isfinite(result["ops_per_second"]) and result["ops_per_second"] > 0
+                for result in (b_json, c_json)
+            ):
                 print(
                     f"[2d] warning: cell ({slabel}, {llabel}) returned INVALID; marking N/A",
                     flush=True,
@@ -1035,8 +1113,15 @@ def run_latency_2d_matrix(
                 )
                 continue
 
-            b_ops = float(b_json.get("completed_ops_per_second", b_json.get("ops_per_second", 0.0)))
-            c_ops = float(c_json.get("completed_ops_per_second", c_json.get("ops_per_second", 0.0)))
+            # Match the main gate. The runner aggregates attempted ops/s across
+            # runs, while completed_ops_per_second can come from a single run.
+            b_ops = float(b_json["ops_per_second"])
+            c_ops = float(c_json["ops_per_second"])
+            rates = b_json.get("runs_ops_per_second", [b_ops]) + c_json.get("runs_ops_per_second", [c_ops])
+            worst = max(rates, key=lambda rate: abs(rate - target_ops))
+            off_target = target_ops > 0 and abs(worst - target_ops) * 100 > tolerance * target_ops
+            if off_target:
+                print(f"[2d] off target ({slabel}, {llabel}): {b_ops:.0f} → {c_ops:.0f} ops/s", flush=True)
             b_keys = float(b_json.get("keys_per_second", 0.0))
             c_keys = float(c_json.get("keys_per_second", 0.0))
             b_put50, c_put50 = _lat_ms(b_json, "put", "p50"), _lat_ms(c_json, "put", "p50")
@@ -1053,6 +1138,13 @@ def run_latency_2d_matrix(
                     "speed": spd,
                     "status": "ok",
                     "reused_main_gate": False,
+                    "paired_p99": _paired_p99(b_json, c_json, runs),
+                    "off_target": off_target,
+                    "worst_target_error_pct": pct_delta(target_ops, worst),
+                    "base_target_error_pct": pct_delta(target_ops, b_ops),
+                    "cur_target_error_pct": pct_delta(target_ops, c_ops),
+                    "base_missed_deadlines": b_json.get("missed_deadlines"),
+                    "cur_missed_deadlines": c_json.get("missed_deadlines"),
                     "base_ops_per_sec": round(b_ops, 2),
                     "cur_ops_per_sec": round(c_ops, 2),
                     "base_keys_per_sec": round(b_keys, 1),
@@ -1078,6 +1170,7 @@ def run_latency_2d_matrix(
         "head_short": head_short,
         "runs_per_cell": runs,
         "ops_per_clone_per_speed": ops_per_clone_per_speed,
+        "target_tolerance_pct": tolerance,
         "scales": [str(sc["label"]) for sc in scales_cfg],
         "loads": [str(ld["label"]) for ld in loads_cfg],
         "cells": cells,
@@ -1307,6 +1400,10 @@ def _extract_profile_summary(
 
     return {
         "name": profile_cfg["name"],
+        "segment_bytes": profile_cfg["segment_bytes"],
+        "eviction_high_watermark_ratio": profile_cfg["eviction_high_watermark_ratio"],
+        "runs": base.get("runs") if base.get("runs") == cur.get("runs") else None,
+        "paired_p99": _paired_p99(base, cur, base.get("runs", 1)),
         "amplify": int(profile_cfg["amplify"]),
         "allow_eviction": bool(profile_cfg["allow_eviction"]),
         "verdict": verdict,
@@ -1655,6 +1752,9 @@ def main() -> int:
             print(f"[2d] warning: 2D latency matrix failed ({exc}); continuing without 2D charts", flush=True)
             latency_2d_data = None
 
+    timelines = {} if args.smoke else run_timelines(
+        builder, head_sha, bench_cfg, run_work_dir / "timeline", base_port + 400
+    )
     overall = worst_verdict(verdicts)
     elapsed = round(time.monotonic() - t_start, 1)
 
@@ -1765,6 +1865,23 @@ def main() -> int:
     if latency_2d_data:
         charts.update(generate_latency_2d_charts(latency_2d_data, charts_dir))
 
+    for name, data in timelines.items():
+        if data["status"] != "ok":
+            continue
+        try:
+            from scripts.timeline import plot
+
+            path = charts_dir / f"timeline-{name}.png"
+            plot(data, name, head_short, path)
+            charts[f"timeline-{name}"] = path
+            detail = charts_dir / f"timeline-detail-{name}.png"
+            plot(data, name, head_short, detail, detail=True)
+            charts[f"timeline-detail-{name}"] = detail
+        except Exception as exc:
+            print(f"[timeline] chart unavailable for {name}: {exc}", flush=True)
+            key = "detail_failed" if f"timeline-{name}" in charts else "chart_failed"
+            data[key] = True
+
     pages_base = cfg["tracker"]["pages_base_url"].rstrip("/")
     flamegraph_url = f"{pages_base}/{flamegraph_rel_docs}" if flamegraph_rel_docs else None
 
@@ -1775,12 +1892,13 @@ def main() -> int:
         profiling=profiling_data,
         chart_rel_paths=chart_rel,
         flamegraph_url=flamegraph_url,
+        timelines=timelines,
     )
     report_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(report_dir / "REPORT.md", archive_md)
     atomic_write_text(
         report_dir / "summary.json",
-        json.dumps({"run": run_record, "profiling": profiling_data}, indent=2, ensure_ascii=False) + "\n",
+        json.dumps({"run": run_record, "profiling": profiling_data, "timelines": timelines}, indent=2, ensure_ascii=False) + "\n",
     )
 
     latest_charts = stage_root / "reports" / "latest" / "charts"
