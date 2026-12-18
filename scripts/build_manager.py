@@ -174,46 +174,65 @@ class BuildManager:
         ).hexdigest()
         return digest[:12]
 
-    def sync_upstream(self) -> None:
+    def sync_upstream(self, max_rounds: int = 3, retry_sleep_sec: float = 5.0) -> None:
         upstream_url = self.cfg["upstream"]["url"]
         fallbacks = list(self.cfg["upstream"].get("fallback_urls") or [])
-        urls = [upstream_url, *fallbacks]
+        urls = [u for u in [upstream_url, *fallbacks] if isinstance(u, str) and u.strip()]
         branch = self.cfg["upstream"]["branch"]
         git_http_opts = [
             "-c",
-            "http.lowSpeedLimit=1000",
+            "http.lowSpeedLimit=500",
             "-c",
-            "http.lowSpeedTime=25",
+            "http.lowSpeedTime=45",
             "-c",
             "http.version=HTTP/1.1",
         ]
         if not (self.src_dir / ".git").exists():
-            print(f"[build] cloning {upstream_url} -> {self.src_dir}", flush=True)
-            _run(
-                ["git", *git_http_opts, "clone", "--no-checkout", upstream_url, str(self.src_dir)],
-                timeout=300,
-            )
+            clone_err: Exception | None = None
+            for url in urls:
+                print(f"[build] cloning {url} -> {self.src_dir}", flush=True)
+                try:
+                    _run(
+                        ["git", *git_http_opts, "clone", "--no-checkout", url, str(self.src_dir)],
+                        timeout=300,
+                    )
+                    clone_err = None
+                    break
+                except Exception as exc:
+                    clone_err = exc
+                    shutil.rmtree(self.src_dir, ignore_errors=True)
+                    print(f"[build] clone from {url} failed ({exc}); trying fallback...", flush=True)
+            if clone_err is not None:
+                raise RuntimeError(f"All upstream clone URLs failed; last error: {clone_err}")
 
         last_err: Exception | None = None
-        for url in urls:
-            print(f"[build] fetching {branch} from {url} ...", flush=True)
-            try:
-                _run(
-                    [
-                        "git",
-                        *git_http_opts,
-                        "fetch",
-                        "--no-tags",
-                        url,
-                        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
-                    ],
-                    cwd=self.src_dir,
-                    timeout=90,
+        for round_idx in range(1, max(1, max_rounds) + 1):
+            for url in urls:
+                print(
+                    f"[build] fetching {branch} from {url} (attempt {round_idx}/{max_rounds}) ...",
+                    flush=True,
                 )
-                return
-            except Exception as exc:
-                last_err = exc
-                print(f"[build] fetch from {url} failed ({exc}); trying fallback...", flush=True)
+                try:
+                    _run(
+                        [
+                            "git",
+                            *git_http_opts,
+                            "fetch",
+                            "--no-tags",
+                            url,
+                            f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+                        ],
+                        cwd=self.src_dir,
+                        timeout=120,
+                    )
+                    return
+                except Exception as exc:
+                    last_err = exc
+                    print(f"[build] fetch from {url} failed ({exc}); trying next...", flush=True)
+            if round_idx < max_rounds and retry_sleep_sec > 0:
+                delay = retry_sleep_sec * (2 ** (round_idx - 1))
+                print(f"[build] all fetch URLs failed on round {round_idx}; retrying in {delay:.0f}s...", flush=True)
+                time.sleep(delay)
         raise RuntimeError(f"All upstream fetch URLs failed; last error: {last_err}")
 
     def resolve_rev(self, rev: str) -> str:
