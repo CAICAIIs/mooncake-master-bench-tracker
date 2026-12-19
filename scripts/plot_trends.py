@@ -18,13 +18,14 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.ticker import FuncFormatter  # noqa: E402
 
 
+# Colorblind-safe Okabe-Ito-inspired palette (distinct in hue and marker shape).
 PALETTE = [
     "#2563eb",  # blue
-    "#dc2626",  # red
-    "#059669",  # emerald
-    "#d97706",  # amber
-    "#7c3aed",  # violet
+    "#d55e00",  # vermilion
+    "#009e73",  # bluish green / teal
+    "#7c3aed",  # purple
     "#0891b2",  # cyan
+    "#ca8a04",  # dark yellow
 ]
 
 MARKERS = ["o", "s", "D", "^", "v", "P"]
@@ -106,13 +107,38 @@ def _format_scale_subtitle(latest_run: dict[str, Any]) -> str:
     amps = sorted({int(p["amplify"]) for p in profiles.values() if p.get("amplify") is not None})
     if not amps:
         return ""
-    max_amp = max(amps)
-    amp_str = "/".join(str(a) for a in amps)
-    if max_amp >= 150:
-        return f"200M-key scale, amplify={amp_str}"
-    if max_amp >= 80:
-        return f"100M-key scale, amplify={amp_str}"
-    return f"scale: amplify={amp_str}"
+    verdict = str(latest_run.get("overall_verdict") or "").upper()
+    v_part = f"Latest: {verdict}" if verdict else ""
+    has_no_evict = any(not p.get("allow_eviction", True) for p in profiles.values())
+    has_evict = any(p.get("allow_eviction", True) for p in profiles.values())
+    if max(amps) >= 150:
+        if has_no_evict and has_evict:
+            s_part = "200M-key scale (eviction amp=200 · cold-fill no-evict amp=187)"
+        else:
+            s_part = f"200M-key scale (amp={'/'.join(str(a) for a in amps)})"
+    elif max(amps) >= 80:
+        s_part = f"100M-key scale (amp={'/'.join(str(a) for a in amps)})"
+    else:
+        s_part = f"amp={'/'.join(str(a) for a in amps)}"
+    return "  ·  ".join(p for p in (v_part, s_part) if p)
+
+
+def _legend_label(pname: str, latest_run: dict[str, Any]) -> str:
+    p = (latest_run.get("profiles") or {}).get(pname) or {}
+    if not p.get("allow_eviction", True):
+        return f"{pname} (no-evict)"
+    return pname
+
+
+def _parse_iso_day(date_str: str | None) -> float | None:
+    if not date_str or len(date_str) < 10:
+        return None
+    from datetime import date as _date
+
+    try:
+        return float(_date.fromisoformat(date_str[:10]).toordinal())
+    except ValueError:
+        return None
 
 
 def _build_series_points(history: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:
@@ -132,24 +158,41 @@ def _build_series_points(history: list[dict[str, Any]]) -> tuple[list[str], list
         head_date = first.get("head_date") or first["date"]
         labels.append(f"{base_date}\n{first['base_short']} (base)")
         labels.append(f"{head_date}\n{first['head_short']} (head)")
-        points.append({"profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
-        points.append({"profiles": {n: _extract_side(p, "cur") for n, p in first.get("profiles", {}).items()}})
+        points.append({"date": base_date, "profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
+        points.append({"date": head_date, "profiles": {n: _extract_side(p, "cur") for n, p in first.get("profiles", {}).items()}})
         return labels, points
 
-    # Multi-day timeline: start with base anchor, then each unique (head_date, head_short) point
-    # (keeping the latest record if duplicate same-day points ever appear in history).
-    labels.append(f"{base_date[5:]}\n{first['base_short']}")
-    points.append({"profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
+    # Multi-day timeline: start with base anchor (explicitly marked), then each unique (head_date, head_short) point.
+    labels.append(f"{base_date[5:]}\n{first['base_short']}\n(base)")
+    points.append({"date": base_date, "profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
     for r in history:
         d = r.get("head_date") or r["date"]
         lbl = f"{d[5:]}\n{r['head_short']}"
-        pt = {"profiles": {n: _extract_side(p, "cur") for n, p in r.get("profiles", {}).items()}}
+        pt = {"date": d, "profiles": {n: _extract_side(p, "cur") for n, p in r.get("profiles", {}).items()}}
         if labels and labels[-1] == lbl:
             points[-1] = pt
         else:
             labels.append(lbl)
             points.append(pt)
     return labels, points
+
+
+def _compute_x_positions(points: list[dict[str, Any]]) -> list[float]:
+    """Space points by real calendar day offset so missing days stay visible."""
+    days = [_parse_iso_day(pt.get("date")) for pt in points]
+    if all(d is not None for d in days) and len(points) >= 2:
+        d0 = days[0]
+        assert d0 is not None
+        xs = [float(d) - d0 for d in days if d is not None]
+        adjusted: list[float] = []
+        for x in xs:
+            if adjusted and x <= adjusted[-1]:
+                adjusted.append(adjusted[-1] + 0.55)
+            else:
+                adjusted.append(x)
+        if adjusted[-1] > 0:
+            return adjusted
+    return [float(i) for i in range(len(points))]
 
 
 def _select_tick_indices(n: int, max_ticks: int = 7) -> list[int]:
@@ -169,12 +212,16 @@ def _style_axis(
     ax: Any,
     title: str,
     ylabel: str,
-    xs: list[int],
+    xs: list[float],
     labels: list[str],
     fmt_thousands: bool = False,
+    subtitle: str = "",
+    compact_xticks: bool = False,
 ) -> None:
-    ax.set_title(title, fontsize=11, fontweight="bold", pad=10, color="#111827")
-    ax.set_ylabel(ylabel, fontsize=9.5, color="#374151")
+    ax.set_title(title, fontsize=11.0, fontweight="bold", pad=16 if subtitle else 10, color="#0f172a")
+    if subtitle:
+        ax.text(0.5, 1.025, subtitle, transform=ax.transAxes, ha="center", va="bottom", fontsize=7.8, color="#64748b")
+    ax.set_ylabel(ylabel, fontsize=9.5, color="#475569")
     ax.grid(True, axis="y", linestyle="-", alpha=0.45, color="#e2e8f0", linewidth=0.9)
     ax.set_axisbelow(True)
     ax.spines["top"].set_visible(False)
@@ -185,18 +232,24 @@ def _style_axis(
     ax.tick_params(axis="x", length=3, color="#cbd5e1", colors="#334155")
 
     tick_idxs = _select_tick_indices(len(labels), max_ticks=7)
-    tick_labels = [
-        labels[i].split("\n")[0] if len(labels) > 8 else labels[i] for i in tick_idxs
-    ]
-    rot = 20 if len(labels) > 6 else 0
-    ax.set_xticks(tick_idxs)
-    ax.set_xticklabels(tick_labels, fontsize=8.4, rotation=rot)
-
-    if len(xs) == 2:
-        ax.set_xlim(-0.18, 1.32)
+    if compact_xticks:
+        tick_labels = [
+            f"{labels[i].splitlines()[0]}\n(base)" if "(base)" in labels[i] else labels[i].splitlines()[0]
+            for i in tick_idxs
+        ]
     else:
-        right_pad = max(0.48, (len(xs) - 1) * 0.145)
-        ax.set_xlim(-0.35, (len(xs) - 1) + right_pad)
+        tick_labels = [
+            labels[i].split("\n")[0] if len(labels) > 8 else labels[i] for i in tick_idxs
+        ]
+    rot = 18 if len(labels) > 6 else 0
+    ax.set_xticks([xs[i] for i in tick_idxs])
+    ax.set_xticklabels(tick_labels, fontsize=8.2, rotation=rot)
+
+    span_x = max(xs[-1] - xs[0], 1.0) if xs else 1.0
+    if len(xs) == 2:
+        ax.set_xlim(xs[0] - span_x * 0.14, xs[-1] + span_x * 0.28)
+    else:
+        ax.set_xlim(xs[0] - span_x * 0.08, xs[-1] + span_x * 0.20)
     if fmt_thousands:
         ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: _fmt_compact(x)))
 
@@ -229,11 +282,15 @@ def _add_chart_header(fig: Any, title: str, subtitle: str) -> None:
         fig.text(0.5, 0.905, subtitle, ha="center", va="center", fontsize=9.2, color="#64748b")
 
 
-def _pad_ylim(ax: Any, vals: list[float], floor_zero: bool = True) -> None:
+def _pad_ylim(ax: Any, vals: list[float], floor_zero: bool = True, *, zero_origin: bool = False) -> None:
     clean = [v for v in vals if v is not None and math.isfinite(v)]
     if not clean:
         return
     lo, hi = min(clean), max(clean)
+    if zero_origin:
+        ymax = max(hi * 1.14, 1.0)
+        ax.set_ylim(0.0, ymax)
+        return
     span = hi - lo if hi > lo else max(abs(hi) * 0.25, 1.0)
     ymin = max(0.0, lo - span * 0.16) if floor_zero else lo - span * 0.16
     ymax = hi + span * 0.18
@@ -262,7 +319,8 @@ def _annotate_endpoints(
         if entries[i][1] - entries[i - 1][1] < min_gap:
             entries[i][1] = entries[i - 1][1] + min_gap
 
-    dx = 0.05 if len(xs) == 2 else max(0.14, (len(xs) - 1) * 0.032)
+    span_x = max(xs[-1] - xs[0], 1.0) if len(xs) >= 2 else 1.0
+    dx = span_x * 0.042
     for raw_y, label_y, color in entries:
         text = value_fmt(raw_y) if callable(value_fmt) else value_fmt.format(raw_y)
         if abs(label_y - raw_y) > yrange * 0.025:
@@ -322,8 +380,11 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
             if name not in profile_names:
                 profile_names.append(name)
 
-    xs = list(range(len(labels)))
+    xs = _compute_x_positions(points)
     ms = 6 if len(xs) <= 10 else 4
+    latest_run = history[-1]
+    year_tag = str(latest_run.get("head_date") or latest_run.get("date") or "")[:4]
+    date_note = f"  ·  {year_tag}" if year_tag.isdigit() else ""
 
     def _series(pname: str, key: str) -> list[float]:
         return [
@@ -332,7 +393,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
         ]
 
     # 1. Throughput chart (Ops/s & Keys/s)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 4.9), dpi=160)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.7), dpi=160)
     ops_series, keys_series = [], []
     handles, leg_labels = [], []
     for idx, pname in enumerate(profile_names):
@@ -340,28 +401,29 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
         mk = MARKERS[idx % len(MARKERS)]
         ops = _series(pname, "ops_per_sec")
         keys = _series(pname, "keys_per_sec")
-        (ln,) = ax1.plot(xs, ops, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
-        ax2.plot(xs, keys, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+        lbl = _legend_label(pname, latest_run)
+        (ln,) = ax1.plot(xs, ops, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
+        ax2.plot(xs, keys, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
         handles.append(ln)
-        leg_labels.append(pname)
+        leg_labels.append(lbl)
         ops_series.append((ops, c, pname))
         keys_series.append((keys, c, pname))
 
-    _style_axis(ax1, "Batch RPC Throughput (Ops/s)", "Ops / sec", xs, labels, fmt_thousands=True)
-    _style_axis(ax2, "Key Throughput (Keys/s)", "Keys / sec", xs, labels, fmt_thousands=True)
-    _pad_ylim(ax1, [v for ys, _, _ in ops_series for v in ys])
-    _pad_ylim(ax2, [v for ys, _, _ in keys_series for v in ys])
+    _style_axis(ax1, "Batch RPC Throughput (Ops/s)", "Ops / sec", xs, labels, fmt_thousands=True, subtitle="Date-spaced · first point is base anchor")
+    _style_axis(ax2, "Key Throughput (Keys/s)", "Keys / sec", xs, labels, fmt_thousands=True, subtitle="~1.7–110 keys/op varies by trace")
+    _pad_ylim(ax1, [v for ys, _, _ in ops_series for v in ys], zero_origin=True)
+    _pad_ylim(ax2, [v for ys, _, _ in keys_series for v in ys], zero_origin=True)
     _annotate_endpoints(ax1, xs, ops_series, _fmt_compact_value)
     _annotate_endpoints(ax2, xs, keys_series, _fmt_compact_value)
-    _add_chart_header(fig, "Mooncake Master — Throughput Trend", f"Higher is better{sub_suffix}")
+    _add_chart_header(fig, "Mooncake Master — Throughput Snapshot", f"Higher is better within each trace{sub_suffix}{date_note}")
     _add_shared_legend(fig, handles, leg_labels)
-    fig.subplots_adjust(left=0.065, right=0.955, top=0.80, bottom=0.22, wspace=0.24)
+    fig.subplots_adjust(left=0.068, right=0.955, top=0.77, bottom=0.24, wspace=0.24)
     tp_path = out_dir / "trend_throughput.png"
     fig.savefig(tp_path)
     plt.close(fig)
 
     # 2. Latency chart — 3 clean panels: Put p99, Put p50, Get p99
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.0, 4.9), dpi=160)
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.0, 4.7), dpi=160)
     p99_s, p50_s, get99_s = [], [], []
     handles, leg_labels = [], []
     for idx, pname in enumerate(profile_names):
@@ -370,33 +432,34 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
         put_p99 = _series(pname, "put_p99_ms")
         put_p50 = _series(pname, "put_p50_ms")
         get_p99 = _series(pname, "get_p99_ms")
-        (ln,) = ax1.plot(xs, put_p99, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
-        ax2.plot(xs, put_p50, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
-        ax3.plot(xs, get_p99, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+        lbl = _legend_label(pname, latest_run)
+        (ln,) = ax1.plot(xs, put_p99, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
+        ax2.plot(xs, put_p50, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
+        ax3.plot(xs, get_p99, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
         handles.append(ln)
-        leg_labels.append(pname)
+        leg_labels.append(lbl)
         p99_s.append((put_p99, c, pname))
         p50_s.append((put_p50, c, pname))
         get99_s.append((get_p99, c, pname))
 
-    _style_axis(ax1, "Put Tail Latency (p99)", "Latency (ms)", xs, labels)
-    _style_axis(ax2, "Put Median Latency (p50)", "Latency (ms)", xs, labels)
-    _style_axis(ax3, "Get Tail Latency (p99)", "Latency (ms)", xs, labels)
-    _pad_ylim(ax1, [v for ys, _, _ in p99_s for v in ys])
-    _pad_ylim(ax2, [v for ys, _, _ in p50_s for v in ys])
-    _pad_ylim(ax3, [v for ys, _, _ in get99_s for v in ys])
+    _style_axis(ax1, "Put Tail Latency (p99)", "Latency (ms)", xs, labels, subtitle="Unpaced Max · lower is better", compact_xticks=True)
+    _style_axis(ax2, "Put Median Latency (p50)", "Latency (ms)", xs, labels, subtitle="Unpaced Max · lower is better", compact_xticks=True)
+    _style_axis(ax3, "Get Tail Latency (p99)", "Latency (ms)", xs, labels, subtitle="Unpaced Max · lower is better", compact_xticks=True)
+    _pad_ylim(ax1, [v for ys, _, _ in p99_s for v in ys], zero_origin=True)
+    _pad_ylim(ax2, [v for ys, _, _ in p50_s for v in ys], zero_origin=True)
+    _pad_ylim(ax3, [v for ys, _, _ in get99_s for v in ys], zero_origin=True)
     _annotate_endpoints(ax1, xs, p99_s, "{:.2f}")
     _annotate_endpoints(ax2, xs, p50_s, "{:.2f}")
     _annotate_endpoints(ax3, xs, get99_s, "{:.2f}")
-    _add_chart_header(fig, "Mooncake Master — Latency Trend", f"Lower is better{sub_suffix}")
+    _add_chart_header(fig, "Mooncake Master — Latency Snapshot", f"Lower is better within each trace{sub_suffix}{date_note}")
     _add_shared_legend(fig, handles, leg_labels)
-    fig.subplots_adjust(left=0.055, right=0.96, top=0.80, bottom=0.22, wspace=0.26)
+    fig.subplots_adjust(left=0.055, right=0.955, top=0.77, bottom=0.24, wspace=0.27)
     lat_path = out_dir / "trend_latency.png"
     fig.savefig(lat_path)
     plt.close(fig)
 
     # 3. Memory & Eviction Health chart (Sync B/key, Peak RSS, Max Eviction Pass)
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.0, 4.9), dpi=160)
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.0, 4.7), dpi=160)
     bpk_s, rss_s, ev_s = [], [], []
     handles, leg_labels = [], []
     for idx, pname in enumerate(profile_names):
@@ -405,33 +468,34 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
         bpk = _series(pname, "bytes_per_key")
         rss = _series(pname, "peak_rss_gib")
         ev = _series(pname, "evict_pass_max_ms")
+        lbl = _legend_label(pname, latest_run)
         if any(math.isfinite(v) and v > 0 for v in bpk):
-            (ln,) = ax1.plot(xs, bpk, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+            (ln,) = ax1.plot(xs, bpk, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
             handles.append(ln)
-            leg_labels.append(pname)
+            leg_labels.append(lbl)
             bpk_s.append((bpk, c, pname))
         if any(math.isfinite(v) and v > 0 for v in rss):
-            ax2.plot(xs, rss, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+            ax2.plot(xs, rss, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
             rss_s.append((rss, c, pname))
         if any(math.isfinite(v) and v > 0 for v in ev):
-            ax3.plot(xs, ev, marker=mk, markersize=ms, linewidth=2.0, color=c, label=pname)
+            ax3.plot(xs, ev, marker=mk, markersize=ms, linewidth=2.0, color=c, label=lbl)
             ev_s.append((ev, c, pname))
 
-    _style_axis(ax1, "Memory Overhead per Key (Sync)", "Bytes / key", xs, labels)
-    _style_axis(ax2, "Peak Master RSS", "RSS (GiB)", xs, labels)
-    _style_axis(ax3, "Max Eviction Pass Latency", "Duration (ms)", xs, labels, fmt_thousands=True)
+    _style_axis(ax1, "Memory Overhead / Key", "Bytes / key", xs, labels, subtitle="Zoomed y-axis (does not start at 0)", compact_xticks=True)
+    _style_axis(ax2, "Peak Master RSS", "RSS (GiB)", xs, labels, subtitle="Zero baseline · lower is better", compact_xticks=True)
+    _style_axis(ax3, "Max Eviction Pass Latency", "Duration (ms)", xs, labels, fmt_thousands=True, subtitle="Single observed pass · zero baseline", compact_xticks=True)
     _pad_ylim(ax1, [v for ys, _, _ in bpk_s for v in ys], floor_zero=True)
-    _pad_ylim(ax2, [v for ys, _, _ in rss_s for v in ys], floor_zero=True)
+    _pad_ylim(ax2, [v for ys, _, _ in rss_s for v in ys], zero_origin=True)
     if ev_s:
-        _pad_ylim(ax3, [v for ys, _, _ in ev_s for v in ys])
+        _pad_ylim(ax3, [v for ys, _, _ in ev_s for v in ys], zero_origin=True)
         _annotate_endpoints(ax3, xs, ev_s, lambda v: f"{v:,.0f}")
     else:
         ax3.text(0.5, 0.5, "N/A (no eviction)", ha="center", va="center", transform=ax3.transAxes, color="#6b7280")
     _annotate_endpoints(ax1, xs, bpk_s, "{:,.0f}")
     _annotate_endpoints(ax2, xs, rss_s, "{:.2f}")
-    _add_chart_header(fig, "Mooncake Master — Memory & Eviction Health", f"Lower is better{sub_suffix}")
+    _add_chart_header(fig, "Mooncake Master — Memory & Eviction Health", f"Lower is better within each trace{sub_suffix}{date_note}")
     _add_shared_legend(fig, handles, leg_labels)
-    fig.subplots_adjust(left=0.055, right=0.96, top=0.80, bottom=0.22, wspace=0.26)
+    fig.subplots_adjust(left=0.055, right=0.955, top=0.77, bottom=0.24, wspace=0.27)
     mem_path = out_dir / "trend_memory_eviction.png"
     fig.savefig(mem_path)
     plt.close(fig)
@@ -558,15 +622,14 @@ def generate_latency_2d_charts(
                 for idx_pt, (cx, cy) in enumerate(cur_pts):
                     fmt = f"{cy:.1f}" if cy >= 10 else f"{cy:.2f}"
                     if len(cur_pts) == 1 and len(base_pts) == 1 and base_pts[0][1] > 0:
-                        dp = (cy - base_pts[0][1]) / base_pts[0][1] * 100.0
-                        fmt = f"{fmt} ms ({dp:+.1f}%)"
+                        fmt = f"{fmt} ms"
                     by_match = base_pts[idx_pt][1] if idx_pt < len(base_pts) else cy
                     place_below = cy < by_match and (cy - y_off) > ymax * 0.06
                     ax.annotate(
                         fmt,
                         xy=(cx, cy),
                         xytext=(cx, cy - y_off if place_below else cy + y_off),
-                        fontsize=8.2,
+                        fontsize=8.6,
                         fontweight="bold",
                         color="#1d4ed8",
                         ha="center",
@@ -576,20 +639,20 @@ def generate_latency_2d_charts(
                     ax.text(
                         0.05,
                         0.92,
-                        "Unpaced Max only\n(reused from main gate)",
+                        "Unpaced Max only\n(not paced by design)",
                         transform=ax.transAxes,
                         ha="left",
                         va="top",
-                        fontsize=7.6,
+                        fontsize=8.0,
                         color="#64748b",
                     )
 
             title = f"{slabel} Keys — {row_title}"
-            ax.set_title(title, fontsize=10.5, fontweight="bold", pad=8, color="#0f172a")
+            ax.set_title(title, fontsize=10.8, fontweight="bold", pad=8, color="#0f172a")
             if col_idx == 0:
-                ax.set_ylabel(ylabel, fontsize=9.2, color="#475569")
+                ax.set_ylabel(ylabel, fontsize=9.4, color="#475569")
             if row_idx == 1:
-                ax.set_xlabel("Measured Throughput (k Ops/s)", fontsize=9.0, color="#475569")
+                ax.set_xlabel("Attempted Throughput (k Ops/s)", fontsize=9.2, color="#475569")
             ax.set_xlim(0.0, xmax_k)
             ax.set_ylim(0.0, ymax)
             ax.grid(True, axis="y", linestyle="-", alpha=0.45, color="#e2e8f0", linewidth=0.9)
@@ -615,9 +678,12 @@ def generate_latency_2d_charts(
 
     # ── Chart 2: 2D Scale x Target Load Heatmap (Put p99 & Get p99) ──
     import numpy as np
+    from matplotlib.patches import Rectangle
 
-    fig, (ax_put, ax_get) = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=150)
-    cmap = plt.get_cmap("RdYlGn_r").with_extremes(bad="#e5e7eb")
+    fig, (ax_put, ax_get) = plt.subplots(1, 2, figsize=(11.8, 4.9), dpi=160)
+    # Colorblind-safe blue (faster) -> neutral white -> red/vermilion (slower)
+    cmap = plt.get_cmap("coolwarm").with_extremes(bad="#e5e7eb")
+    runs_per_cell = latency_2d.get("runs_per_cell", 3)
 
     heat_specs = [
         (ax_put, "Put p99 Latency (Scale × Target Load)", "cur_put_p99_ms", "put_p99_delta_pct"),
@@ -650,37 +716,44 @@ def generate_latency_2d_charts(
         for r_i, slabel in enumerate(scales):
             for c_i, llabel in enumerate(loads):
                 c = cell_map.get((slabel, llabel))
-                if c and c.get("status") == "ok" and not heat_label(c, delta_k):
-                    d = _as_float(c.get(delta_k))
-                    if math.isfinite(d):
-                        mat[r_i, c_i] = d
+                if not c or c.get("status") != "ok":
+                    continue
+                lbl = heat_label(c, delta_k)
+                if lbl in ("incomparable", "off target", "no samples"):
+                    continue
+                d = _as_float(c.get(delta_k))
+                if math.isfinite(d):
+                    mat[r_i, c_i] = d
 
         im = ax.imshow(mat, cmap=cmap, vmin=-25.0, vmax=25.0, aspect="auto")
         im_ref = im
-        ax.set_title(title, fontsize=11.0, fontweight="bold", pad=10, color="#111827")
+        ax.set_title(title, fontsize=10.8, fontweight="bold", pad=10, color="#0f172a")
         ax.set_xticks(range(len(loads)))
         ax.set_xticklabels(
             [f"{lbl}\n(unpaced)" if lbl.lower() == "max" else f"{lbl} Ops/s" for lbl in loads],
-            fontsize=9.0,
+            fontsize=8.8,
         )
         ax.set_yticks(range(len(scales)))
-        ax.set_yticklabels([f"{s} Keys" for s in scales], fontsize=9.5, fontweight="bold")
-        ax.set_xlabel("Target Offered Load", fontsize=9.5, color="#374151", labelpad=8)
+        ax.set_yticklabels([f"{s} Keys" for s in scales], fontsize=9.4, fontweight="bold")
+        ax.set_xlabel("Target Offered Load", fontsize=9.2, color="#475569", labelpad=8)
         if ax is ax_put:
-            ax.set_ylabel("Key Scale", fontsize=9.5, color="#374151")
+            ax.set_ylabel("Key Scale", fontsize=9.2, color="#475569")
 
-        # Subtle white cell gridlines
         ax.set_xticks(np.arange(-0.5, len(loads), 1), minor=True)
         ax.set_yticks(np.arange(-0.5, len(scales), 1), minor=True)
-        ax.grid(which="minor", color="#ffffff", linestyle="-", linewidth=2.0)
+        ax.grid(which="minor", color="#ffffff", linestyle="-", linewidth=2.2)
         ax.tick_params(which="minor", bottom=False, left=False)
 
         for r_i, slabel in enumerate(scales):
             for c_i, llabel in enumerate(loads):
                 c = cell_map.get((slabel, llabel))
                 if not c or c.get("status") != "ok":
-                    na_text = "—" if (c and c.get("status") == "skipped") else "N/A"
-                    ax.text(c_i, r_i, na_text, ha="center", va="center", fontsize=9.5, color="#6b7280")
+                    is_skip = bool(c and c.get("status") == "skipped")
+                    if is_skip:
+                        ax.add_patch(Rectangle((c_i - 0.5, r_i - 0.5), 1, 1, facecolor="#f8fafc", edgecolor="#ffffff", linewidth=2.0, zorder=2))
+                        ax.text(c_i, r_i, "not run", ha="center", va="center", fontsize=8.5, color="#94a3b8", zorder=3)
+                    else:
+                        ax.text(c_i, r_i, "N/A", ha="center", va="center", fontsize=9.5, color="#6b7280")
                     continue
                 cur_ms = _as_float(c.get(val_k))
                 delta = _as_float(c.get(delta_k))
@@ -690,47 +763,51 @@ def generate_latency_2d_charts(
                     continue
                 d_disp = 0.0 if (not math.isfinite(delta) or abs(delta) < 0.05) else delta
                 d_str = f"{d_disp:+.1f}%" if math.isfinite(delta) else "N/A"
-                ops_str = f"{cur_ops / 1000.0:.0f}k/s" if math.isfinite(cur_ops) else ""
-                fg = "#ffffff" if (math.isfinite(delta) and abs(min(max(delta, -25.0), 25.0)) >= 16.0) else "#111827"
                 label = heat_label(c, delta_k)
-                if label:
-                    fg = "#111827"
+                if label == "uncertain":
+                    ax.add_patch(
+                        Rectangle(
+                            (c_i - 0.5, r_i - 0.5), 1, 1,
+                            facecolor="none", edgecolor="#94a3b8", hatch="///", linewidth=0.0, alpha=0.22, zorder=2,
+                        )
+                    )
+                tinted_dark = (
+                    label not in ("incomparable", "off target", "no samples")
+                    and math.isfinite(delta)
+                    and abs(min(max(delta, -25.0), 25.0)) >= 16.0
+                )
+                fg = "#ffffff" if tinted_dark else "#0f172a"
+                sub_fg = "#f1f5f9" if tinted_dark else "#334155"
                 op_name = delta_k.split("_")[0]
                 ci_bounds = c.get("paired_p99", {}).get(op_name, {}).get("ci95_pct")
                 if ci_bounds and len(ci_bounds) == 2:
                     lo, hi = ci_bounds
-                    if max(abs(lo), abs(hi)) >= 10:
-                        ci_txt = f"[{lo:+.0f},{hi:+.0f}]%"
-                    else:
-                        ci_txt = f"[{lo:+.1f},{hi:+.1f}]%"
-                    short_ops = f"{cur_ops / 1000.0:.0f}k" if math.isfinite(cur_ops) else ""
-                    foot_str = f"{short_ops} · {ci_txt}" if short_ops else ci_txt
+                    ci_txt = f"[{lo:+.0f},{hi:+.0f}]%" if max(abs(lo), abs(hi)) >= 10 else f"[{lo:+.1f},{hi:+.1f}]%"
+                    foot_str = ci_txt
                 else:
-                    foot_str = ops_str
-                sub_fg = "#f3f4f6" if fg == "#ffffff" else "#374151"
-                med_str = f"Med {d_str}" if math.isfinite(delta) else "N/A"
-                if label:
-                    ax.text(c_i, r_i - 0.25, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=9.8, fontweight="bold", color=fg)
-                    ax.text(c_i, r_i - 0.02, med_str, ha="center", va="center", fontsize=8.0, fontweight="bold", color=fg)
-                    ax.text(c_i, r_i + 0.17, f"({label})", ha="center", va="center", fontsize=7.2, color=sub_fg)
+                    foot_str = f"{cur_ops / 1000.0:.0f}k/s" if math.isfinite(cur_ops) else ""
+                if label in ("incomparable", "off target", "no samples"):
+                    ax.text(c_i, r_i - 0.18, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=9.8, fontweight="bold", color=fg, zorder=3)
+                    ax.text(c_i, r_i + 0.08, f"({label})", ha="center", va="center", fontsize=8.0, color=sub_fg, zorder=3)
                     if foot_str:
-                        ax.text(c_i, r_i + 0.36, foot_str, ha="center", va="center", fontsize=6.1 if ci_bounds else 7.4, color=sub_fg)
+                        ax.text(c_i, r_i + 0.30, foot_str, ha="center", va="center", fontsize=7.6, color=sub_fg, zorder=3)
                 else:
-                    ax.text(c_i, r_i - 0.19, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=10.2, fontweight="bold", color=fg)
-                    ax.text(c_i, r_i + 0.08, f"({med_str})", ha="center", va="center", fontsize=8.6, fontweight="bold", color=fg)
+                    mid = f"{d_str}~" if label == "uncertain" else d_str
+                    ax.text(c_i, r_i - 0.21, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=10.2, fontweight="bold", color=fg, zorder=3)
+                    ax.text(c_i, r_i + 0.05, mid, ha="center", va="center", fontsize=9.2, fontweight="bold", color=fg, zorder=3)
                     if foot_str:
-                        ax.text(c_i, r_i + 0.34, foot_str, ha="center", va="center", fontsize=6.4 if ci_bounds else 7.8, color=sub_fg)
+                        ax.text(c_i, r_i + 0.31, foot_str, ha="center", va="center", fontsize=7.6, color=sub_fg, zorder=3)
 
     _add_chart_header(
         fig,
-        f"Mooncake Master — 2D Latency Matrix ({profile})",
-        f"{base_short} → {head_short}  ·  Middle: Median P99 Δ%  ·  Footer: Ops/s · Paired-mean 95% CI",
+        f"Mooncake Master — 2D Latency Matrix ({profile}, n={runs_per_cell} pairs)",
+        f"{base_short} → {head_short}  ·  Hatched/~: 95% CI spans 0 (not sig.)  ·  Bottom: Paired-mean 95% CI  ·  \"not run\": skipped by design",
     )
-    fig.subplots_adjust(left=0.085, right=0.89, top=0.79, bottom=0.16, wspace=0.22)
+    fig.subplots_adjust(left=0.105, right=0.885, top=0.78, bottom=0.16, wspace=0.22)
     if im_ref is not None:
-        cbar_ax = fig.add_axes([0.91, 0.16, 0.018, 0.63])
+        cbar_ax = fig.add_axes([0.905, 0.16, 0.018, 0.62])
         cbar = fig.colorbar(im_ref, cax=cbar_ax)
-        cbar.set_label("Median Δ% (green = faster, red = slower)", fontsize=9.0, color="#374151")
+        cbar.set_label("Median P99 Δ% (blue = faster, red = slower)", fontsize=8.8, color="#334155")
     heatmap_path = out_dir / "latency_2d_heatmap.png"
     fig.savefig(heatmap_path)
     plt.close(fig)

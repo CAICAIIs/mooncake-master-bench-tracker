@@ -76,8 +76,8 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
                  weight="bold" if bold else "normal", **kw)
 
     series = {op: [_p99_ms(w, op) for w in data["windows"]] for op in colors}
-    label(.043, .942, "MOONCAKE    /    MASTER   P99", "#2058ba", 10, True)
-    label(.957, .942, f"{profile}    ·    {sha}", ha="right")
+    label(.043, .942, "DIAGNOSTIC REPLAY (SINGLE RUN, PROBES)  ·  NOT A/B GATE" if not zh else "单次诊断回放（含探针）· 非 A/B 门禁", "#2058ba", 9.0, True)
+    label(.957, .942, f"{profile}    ·    {sha}", ha="right", size=10)
     if peak:
         value, sec, op, count = peak
         valid = [v for v in series[op] if math.isfinite(v)]
@@ -85,26 +85,34 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
         title = f"{span}     {op.title()} P99   {value:.2f} ms"
         if len(valid) >= 3 and median > 0:
             ratio = value / median
-            title = (f"{span[:-2]} 秒，{op.title()} P99 达到本轮中位数的 {ratio:.2f} 倍" if zh else
-                     f"{span}    {op.title()} P99 reached {ratio:.2f}× its median")
-            notes = [f"{op.title()} 每秒 P99 的中位数 {median:.2f} ms" if zh else f"Median {op.title()} P99  {median:.2f} ms"]
+            title = (f"{span[:-2]} 秒，{op.title()} 1s P99 达 {value:.2f} ms（中位 {ratio:.1f}×）" if zh else
+                     f"{span}    {op.title()} 1s P99 peaked at {value:.2f} ms ({ratio:.1f}× median)")
+            notes = [
+                f"每秒 P99 中位 {median:.2f} ms · 共 {len(data['windows'])} 窗"
+                if zh else
+                f"Median 1s {op.title()} P99: {median:.2f} ms ({len(data['windows'])} windows, n={count:,})"
+            ]
         else:
             notes = []
         end = min(sec + 1, duration)
         if any(a < end and b > sec for a, b, _ in growth):
-            notes.append("同期观测到扩容" if zh else "Growth observed")
+            notes.append("同期见 SlotMap 扩容（非因果）" if zh else "SlotMap growth overlap (non-causal)")
         if any(a < end and b > sec for a, b, *_ in evictions):
             notes.append("同期有驱逐" if zh else "Eviction overlapped")
         elif evictions or data.get("eviction_unpaired_count", 0):
             unpaired = int(data.get("eviction_unpaired_count", 0))
-            note = "热点窗口未见已计时驱逐" if zh else "No timed eviction overlap observed"
+            if evictions and all(a >= end for a, *_ in evictions):
+                noun = "pass" if len(evictions) == 1 else "passes"
+                note = f"峰值早于 {len(evictions)} 次驱逐" if zh else f"Peak precedes {len(evictions)} eviction {noun}"
+            else:
+                note = "热点窗口未见已计时驱逐" if zh else "No timed eviction overlap"
             if unpaired > 0:
                 note += f"（{unpaired} 轮未配对）" if zh else f" ({unpaired} unpaired)"
             notes.append(note)
         if count < 100:
             notes.append(f"仅 {count} 个样本" if zh else f"Small sample (n={count})")
-        label(.043, .855, title, ink, 19, True)
-        label(.043, .778, "    ·    ".join(notes))
+        label(.043, .855, title, ink, 16.5, True)
+        label(.043, .778, "  ·  ".join(notes), size=9.8)
     else:
         label(.043, .855, "无有效样本" if zh else "No latency samples", ink, 19, True)
 
@@ -115,6 +123,7 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
     ax.set_ylim(0, ymax)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g} ms"))
+    ax.set_ylabel("1s P99 latency", fontsize=9.5, color=muted, labelpad=6)
     ax.grid(axis="y", color="#dce4ee", linewidth=.8)
     ax.set_axisbelow(True)
     ax.tick_params(labelbottom=False)
@@ -126,7 +135,7 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
     events.xaxis.set_major_locator(MaxNLocator(nbins=8))
     events.xaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}s"))
     events.set_ylim(0, 2)
-    events.set_yticks([1.5, .5], ["扩容", "驱逐"] if zh else ["Growth", "Eviction"])
+    events.set_yticks([1.5, .5], ["SlotMap 扩容", "驱逐"] if zh else ["SlotMap\ngrowth", "Eviction"])
     for y in (.5, 1.5):
         events.axhspan(y - .27, y + .27, color="#eef2f7", lw=0, zorder=0)
     for a, b, _ in growth:
@@ -134,6 +143,10 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
     for a, b, *_ in evictions:
         events.axvspan(a, b, ymin=.10, ymax=.40, color="#dd8b16", lw=1)
         ax.axvspan(a, b, color="#fff1d4", lw=0, zorder=0)
+    if evictions:
+        ev_start = min(a for a, *_ in evictions)
+        ax.text(ev_start + duration * 0.015, ymax * 0.94, "驱逐阶段" if zh else "Eviction passes",
+                fontsize=8.5, color="#b45309", weight="bold", va="top", ha="left")
     if not growth and not data["growth_available"]:
         events.text(duration / 2, 1.5, "缺测" if zh else "Unavailable", ha="center", va="center", color=muted)
     if not evictions:
@@ -163,7 +176,7 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
         floor = pos + .13
         if last == len(series[op]) - 1:
             ax.plot([1, 1.025], [y, pos], transform=ax.transAxes, color="#9aabbd", lw=1, ls="--", clip_on=False)
-        ax.text(1.035, pos, op.title(), transform=ax.transAxes, va="center", fontsize=12,
+        ax.text(1.03, pos, f"{op.title()} P99", transform=ax.transAxes, va="center", fontsize=10.5,
                 color=colors[op], weight="bold")
     if peak:
         value, _, op, _ = peak

@@ -64,8 +64,8 @@ class TestTimeline(unittest.TestCase):
             fig = save.call_args.args[0]
             self.assertEqual(len(fig.axes), 2)
             labels = " ".join(t.get_text() for t in fig.texts)
-            self.assertIn("3.00×", labels)
-            self.assertIn("No timed eviction overlap observed", labels)
+            self.assertIn("3.0×", labels)
+            self.assertIn("Peak precedes 1 eviction pass", labels)
             plot(data, "fixture", "test", Path("detail.png"), detail=True)
             self.assertEqual(len(save.call_args.args[0].axes), 5)
 
