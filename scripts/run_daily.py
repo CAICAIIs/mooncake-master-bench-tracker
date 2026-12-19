@@ -252,17 +252,73 @@ def atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def _load_pending_notifications(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _save_pending_notifications(path: Path, items: list[dict[str, Any]]) -> None:
+    if not items:
+        path.unlink(missing_ok=True)
+        return
+    atomic_write_text(path, json.dumps(items, indent=2, ensure_ascii=False) + "\n")
+
+
+def _replay_pending_notifications(
+    path: Path,
+    cfg: dict[str, Any],
+    token: str,
+) -> None:
+    pending = _load_pending_notifications(path)
+    if not pending:
+        return
+    remaining: list[dict[str, Any]] = []
+    for item in pending:
+        label = item.get("comment_key") or item.get("tracker_sha", "?")[:8]
+        try:
+            if item.get("ensure_pages"):
+                ensure_github_pages(cfg["tracker"]["repo"], token)
+            reg_alert_raw = item.get("regression_alert")
+            reg_alert = tuple(reg_alert_raw) if isinstance(reg_alert_raw, list) and len(reg_alert_raw) == 2 else None
+            pub = publish_to_upstream_issue(
+                cfg=cfg,
+                month_str=item["month_str"],
+                tracking_body=item["tracking_body"],
+                daily_comment=item["daily_comment"],
+                token=token,
+                regression_alert=reg_alert,
+                target_repo_override=item.get("target_issue_repo"),
+                date_str=item.get("comment_key") or item.get("date_str"),
+                alert_marker=item.get("alert_marker"),
+            )
+            print(f"[daily] replayed pending notification for {label}: {json.dumps(pub)}", flush=True)
+        except Exception as exc:
+            print(f"[daily] warning: pending notification replay failed for {label} ({exc}); keeping queued", flush=True)
+            remaining.append(item)
+    _save_pending_notifications(path, remaining)
+
+
 def upsert_history_atomic(
     history_path: Path, run_record: dict[str, Any]
 ) -> list[dict[str, Any]]:
     existing_all = load_history(history_path, max_points=10000)
+    target_run_id = run_record.get("run_id")
     target_date = run_record.get("date")
-    # Keep exactly one canonical daily record per calendar date so re-runs on the
-    # same day never produce duplicate X-axis points in trend charts.
+    # Preserve distinct formal runs even on the same calendar date; only deduplicate
+    # exact matching run_id (or legacy records lacking run_id by date).
     deduped: list[dict[str, Any]] = []
     replaced = False
     for prev in existing_all:
-        if target_date and prev.get("date") == target_date:
+        same_run = bool(target_run_id and prev.get("run_id") == target_run_id)
+        legacy_same_date = bool(
+            not target_run_id and not prev.get("run_id") and target_date and prev.get("date") == target_date
+        )
+        if same_run or legacy_same_date:
             if not replaced:
                 deduped.append(run_record)
                 replaced = True
@@ -893,8 +949,20 @@ def run_ab_profile(
     return str(raw_verdict), baseline, current, gate
 
 
-def _lat_ms(rep: dict[str, Any], op: str, pct: str) -> float:
-    return round(float(rep.get(f"{op}_latency_us", {}).get(pct, 0.0)) / 1000.0, 3)
+def _lat_ms(rep: dict[str, Any], op: str, pct: str) -> float | None:
+    ops_count = rep.get(f"{op}_ops")
+    if isinstance(ops_count, (int, float)) and not isinstance(ops_count, bool) and ops_count <= 0:
+        return None
+    raw = (rep.get(f"{op}_latency_us") or {}).get(pct)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return round(val / 1000.0, 3)
 
 
 def compute_orthogonal_speed(
@@ -1007,6 +1075,32 @@ def run_latency_2d_matrix(
     existing = (existing_profile_summaries or {}).get(profile_name)
 
     cells: list[dict[str, Any]] = []
+    valid_load_labels = {str(ld["label"]) for ld in loads_cfg}
+    scale_allowed_loads: dict[str, set[str] | None] = {}
+    scale_loads_summary: dict[str, list[str]] = {}
+    for sc in scales_cfg:
+        slabel = str(sc["label"])
+        allowed_loads: set[str] | None = None
+        if "loads" in sc:
+            raw_loads = sc["loads"]
+            if (
+                not isinstance(raw_loads, list)
+                or not raw_loads
+                or any(not isinstance(x, str) or not x.strip() for x in raw_loads)
+            ):
+                raise ValueError(f"latency_2d scale {slabel!r} 'loads' must be a non-empty list of strings")
+            unknown = sorted(set(raw_loads) - valid_load_labels)
+            if unknown:
+                raise ValueError(
+                    f"latency_2d scale {slabel!r} lists unknown load label(s): {unknown} "
+                    f"(valid: {sorted(valid_load_labels)})"
+                )
+            allowed_loads = set(raw_loads)
+        scale_allowed_loads[slabel] = allowed_loads
+        scale_loads_summary[slabel] = [
+            str(ld["label"]) for ld in loads_cfg if allowed_loads is None or str(ld["label"]) in allowed_loads
+        ]
+
     port_cursor = base_port
 
     for sc in scales_cfg:
@@ -1019,7 +1113,7 @@ def run_latency_2d_matrix(
             "eviction_high_watermark_ratio": float(sc["eviction_high_watermark_ratio"]),
             "allow_eviction": bool(sc.get("allow_eviction", True)),
         }
-        allowed_loads = {str(x) for x in sc["loads"]} if "loads" in sc else None
+        allowed_loads = scale_allowed_loads[slabel]
         for ld in loads_cfg:
             llabel = str(ld["label"])
             target_ops = float(ld["target_ops_per_sec"])
@@ -1101,7 +1195,7 @@ def run_latency_2d_matrix(
                 flush=True,
             )
             try:
-                verdict, b_json, c_json, _ = run_ab_profile(
+                verdict, b_json, c_json, gate_json = run_ab_profile(
                     base_art=base_art,
                     head_art=head_art,
                     profile_cfg=pcfg,
@@ -1113,7 +1207,7 @@ def run_latency_2d_matrix(
                 )
             except Exception as exc:
                 print(f"[2d] warning: cell ({slabel}, {llabel}) failed: {exc}", flush=True)
-                verdict, b_json, c_json = "invalid", {}, {}
+                verdict, b_json, c_json, gate_json = "invalid", {}, {}, {}
 
             if verdict == "invalid" or not all(
                 result and result.get("runs", 1) == runs
@@ -1160,6 +1254,18 @@ def run_latency_2d_matrix(
             b_get50, c_get50 = _lat_ms(b_json, "get", "p50"), _lat_ms(c_json, "get", "p50")
             b_get99, c_get99 = _lat_ms(b_json, "get", "p99"), _lat_ms(c_json, "get", "p99")
             b_ex99, c_ex99 = _lat_ms(b_json, "exist", "p99"), _lat_ms(c_json, "exist", "p99")
+            ev_verdict = gate_json.get("read_evicted_verdict")
+            comparable = ev_verdict in (None, "pass")
+            base_op_samples = {
+                op: int(b_json[f"{op}_ops"])
+                for op in ("put", "get")
+                if isinstance(b_json.get(f"{op}_ops"), (int, float)) and not isinstance(b_json.get(f"{op}_ops"), bool)
+            }
+            cur_op_samples = {
+                op: int(c_json[f"{op}_ops"])
+                for op in ("put", "get")
+                if isinstance(c_json.get(f"{op}_ops"), (int, float)) and not isinstance(c_json.get(f"{op}_ops"), bool)
+            }
             cells.append(
                 {
                     "scale_label": slabel,
@@ -1169,6 +1275,10 @@ def run_latency_2d_matrix(
                     "speed": spd,
                     "status": "ok",
                     "reused_main_gate": False,
+                    "comparable": comparable,
+                    "read_evicted_verdict": ev_verdict,
+                    "base_op_samples": base_op_samples,
+                    "op_samples": cur_op_samples,
                     "paired_p99": _paired_p99(b_json, c_json, runs),
                     "off_target": off_target,
                     "worst_target_error_pct": pct_delta(target_ops, worst),
@@ -1207,6 +1317,7 @@ def run_latency_2d_matrix(
         "target_tolerance_pct": tolerance,
         "scales": [str(sc["label"]) for sc in scales_cfg],
         "loads": [str(ld["label"]) for ld in loads_cfg],
+        "scale_loads": scale_loads_summary,
         "cells": cells,
     }
 
@@ -1249,12 +1360,17 @@ def bisect_regression(
     evidence: list[dict[str, Any]] = []
     tested_cache: dict[str, tuple[str, list[str]]] = {}
 
+    class _BudgetExhausted(Exception):
+        pass
+
     def _eval_commit(sha: str, label: str) -> tuple[str, list[str]]:
         nonlocal steps
         if sha == base_art.sha:
             return "pass", []
         if sha in tested_cache:
             return tested_cache[sha]
+        if steps >= max_steps:
+            raise _BudgetExhausted(f"step budget ({max_steps}) reached")
         steps += 1
         short = sha[:8]
         print(f"[bisect] step {steps}: testing {short} ({label[:60]})", flush=True)
@@ -1352,7 +1468,16 @@ def bisect_regression(
         }
 
     # Verify immediate parent passes if parent != base_art.
-    parent_sha = builder.resolve_rev(f"{cand['sha']}~1")
+    try:
+        parent_sha = builder.resolve_rev(f"{cand['sha']}~1")
+    except Exception as exc:
+        return {
+            "status": "unresolved",
+            "reason": f"failed to resolve parent of {cand['short_sha']}: {exc}",
+            "suspect_range": cand["short_sha"],
+            "steps": steps,
+            "evidence": evidence,
+        }
     if parent_sha != base_art.sha:
         try:
             p_verdict, _ = _eval_commit(parent_sha, f"verify parent of {cand['short_sha']}")
@@ -1476,8 +1601,8 @@ def _extract_profile_summary(
         "bpk_delta_pct": pct_delta(b_bpk, c_bpk),
         "base_peak_util_pct": base_tel.get("peak_util_pct"),
         "cur_peak_util_pct": cur_tel.get("peak_util_pct"),
-        "base_evict_passes": int(base_tel.get("evict_passes", 0)),
-        "cur_evict_passes": int(cur_tel.get("evict_passes", 0)),
+        "base_evict_passes": int(base_tel["evict_passes"]) if base_tel.get("evict_passes") is not None else None,
+        "cur_evict_passes": int(cur_tel["evict_passes"]) if cur_tel.get("evict_passes") is not None else None,
         "base_evict_pass_max_ms": b_ev_max,
         "cur_evict_pass_max_ms": c_ev_max,
         "evict_max_delta_pct": pct_delta(b_ev_max, c_ev_max),
@@ -1520,6 +1645,15 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     is_formal = not args.dry_run and not args.smoke
+    pending_notif_path = work_dir / "pending_notifications.json"
+    token: str | None = None
+    if is_formal and not args.no_issue and cfg["issue"].get("enabled", True):
+        try:
+            token = load_github_token(Path(os.path.expanduser(cfg["paths"]["github_token_file"])))
+            _replay_pending_notifications(pending_notif_path, cfg, token)
+        except Exception as exc:
+            print(f"[daily] warning: pending notification check failed ({exc})", flush=True)
+
     tz = ZoneInfo(str(cfg.get("timezone", "Asia/Shanghai")))
     t_start = time.monotonic()
     now = datetime.now(tz)
@@ -1681,6 +1815,7 @@ def main() -> int:
                     )
 
         # Clean post-gate telemetry pass WITHOUT LD_PRELOAD so RSS / B/key stay uncontaminated.
+        # Handle each side independently so one failure never discards the other side.
         print(f"[telemetry] clean observed pass for {pcfg['name']}", flush=True)
         obs_base_dir = run_work_dir / "obs" / pcfg["name"] / "base"
         obs_cur_dir = run_work_dir / "obs" / pcfg["name"] / "current"
@@ -1697,6 +1832,10 @@ def main() -> int:
                 metrics_port=obs_port + 1000,
                 sampler_so=None,
             )
+        except Exception as exc:
+            print(f"[telemetry] warning: base observed pass failed for {pcfg['name']} ({exc}); marking base telemetry N/A", flush=True)
+            base_tel = {}
+        try:
             cur_tel = run_observed_pass(
                 master_bin=head_art.master_bin,
                 bench_bin=head_art.bench_bin,
@@ -1709,8 +1848,8 @@ def main() -> int:
                 sampler_so=None,
             )
         except Exception as exc:
-            print(f"[telemetry] warning: observed pass failed for {pcfg['name']} ({exc}); marking telemetry N/A", flush=True)
-            base_tel, cur_tel = {}, {}
+            print(f"[telemetry] warning: current observed pass failed for {pcfg['name']} ({exc}); marking current telemetry N/A", flush=True)
+            cur_tel = {}
 
         verdicts.append(verdict)
         profile_summaries[pcfg["name"]] = _extract_profile_summary(
@@ -1810,11 +1949,17 @@ def main() -> int:
     # Build ALL artifacts (history.jsonl, charts, REPORT.md, summary.json, SVG) inside
     # an isolated staging dir FIRST so formal REPO_ROOT files and baseline history are
     # NEVER mutated until remote GitHub publishing succeeds.
+    # Use a collision-free archive key so multiple formal runs on the same calendar date
+    # never overwrite an earlier report, FlameGraph, or upstream issue comment.
+    existing_same_date = any(
+        r.get("date") == date_str and r.get("run_id") != run_id for r in history_rows
+    )
+    archive_key = f"{date_str}-{now.strftime('%H%M%S')}" if existing_same_date else date_str
     stage_root = run_work_dir / ("stage" if is_formal else "preview")
     shutil.rmtree(stage_root, ignore_errors=True)
-    report_dir = stage_root / "reports" / date_str
+    report_dir = stage_root / "reports" / archive_key
     charts_dir = report_dir / "charts"
-    report_rel_path = f"reports/{date_str}/REPORT.md"
+    report_rel_path = f"reports/{archive_key}/REPORT.md"
 
     if (
         profiling_data
@@ -1824,14 +1969,14 @@ def main() -> int:
         and cur_folded is not None
     ):
         svg_name = f"diff-flamegraph-{perf_profile}.svg"
-        docs_svg = stage_root / "docs" / date_str / svg_name
+        docs_svg = stage_root / "docs" / archive_key / svg_name
         if render_diff_flamegraph_svg(
             base_folded=base_folded,
             cur_folded=cur_folded,
             title=f"Mooncake Master Diff FlameGraph ({perf_profile}: {base_short} -> {head_short})",
             out_svg=docs_svg,
         ):
-            flamegraph_rel_docs = f"{date_str}/{svg_name}"
+            flamegraph_rel_docs = f"{archive_key}/{svg_name}"
 
     triage_payload = {
         "overall_verdict": overall,
@@ -1854,6 +1999,8 @@ def main() -> int:
         "run_id": run_id,
         "run_kind": run_kind,
         "date": date_str,
+        "archive_key": archive_key,
+        "comment_key": archive_key,
         "base_date": base_meta["committed_at"][:10],
         "head_date": head_meta["committed_at"][:10],
         "month": month_str,
@@ -1952,30 +2099,47 @@ def main() -> int:
     # Explicit manifest of staged files to publish atomically via GitHub API.
     artifact_rel_paths = [
         "history/history.jsonl",
-        f"reports/{date_str}/REPORT.md",
-        f"reports/{date_str}/summary.json",
+        f"reports/{archive_key}/REPORT.md",
+        f"reports/{archive_key}/summary.json",
     ]
+    new_latest_chart_paths: set[str] = set()
     for p in charts.values():
-        artifact_rel_paths.append(f"reports/{date_str}/charts/{p.name}")
-        artifact_rel_paths.append(f"reports/latest/charts/{p.name}")
+        artifact_rel_paths.append(f"reports/{archive_key}/charts/{p.name}")
+        latest_rel = f"reports/latest/charts/{p.name}"
+        artifact_rel_paths.append(latest_rel)
+        new_latest_chart_paths.add(latest_rel)
     if flamegraph_rel_docs:
         artifact_rel_paths.append(f"docs/{flamegraph_rel_docs}")
 
-    token_file = Path(os.path.expanduser(cfg["paths"]["github_token_file"]))
-    token = load_github_token(token_file)
+    # Remove stale charts under reports/latest/charts/ that were not generated by this run.
+    ls_latest = subprocess.run(
+        ["git", "ls-tree", "--name-only", "HEAD", "--", "reports/latest/charts"],
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    stale_latest_charts = (
+        [line.strip() for line in ls_latest.stdout.splitlines() if line.strip() and line.strip() not in new_latest_chart_paths]
+        if ls_latest.returncode == 0
+        else []
+    )
+
+    if token is None:
+        token_file = Path(os.path.expanduser(cfg["paths"]["github_token_file"]))
+        token = load_github_token(token_file)
 
     tracker_sha = push_tracker_artifacts(
         repo_root=REPO_ROOT,
         cfg=cfg,
-        commit_msg=f"bench({date_str}): {overall.upper()} {base_short}..{head_short}",
+        commit_msg=f"bench({archive_key}): {overall.upper()} {base_short}..{head_short}",
         token=token,
         artifact_paths=artifact_rel_paths,
         source_root=stage_root,
         dry_run=False,
+        delete_paths=stale_latest_charts,
     )
-
-    if flamegraph_rel_docs:
-        ensure_github_pages(cfg["tracker"]["repo"], token)
 
     tracker_repo = cfg["tracker"]["repo"]
     raw_prefix = f"https://raw.githubusercontent.com/{tracker_repo}/{tracker_sha}"
@@ -1985,7 +2149,7 @@ def main() -> int:
     if flamegraph_url:
         links["flamegraph_url"] = flamegraph_url
     for k, p in charts.items():
-        links[f"chart_{k}"] = f"{raw_prefix}/reports/{date_str}/charts/{p.name}"
+        links[f"chart_{k}"] = f"{raw_prefix}/reports/{archive_key}/charts/{p.name}"
 
     tracking_body = render_tracking_issue_body(
         month_str=month_str,
@@ -2019,6 +2183,26 @@ def main() -> int:
                     "regression_title_prefix", "[Perf Regression] Mooncake Master"
                 ),
             )
+        alert_marker = f"<!-- mooncake-bench-tracker:alert:{base_sha}..{head_sha} -->"
+        # Persist BEFORE external calls so a transient Pages/Issue failure never loses alerts.
+        pending_entry = {
+            "tracker_sha": tracker_sha,
+            "month_str": month_str,
+            "comment_key": archive_key,
+            "date_str": date_str,
+            "tracking_body": tracking_body,
+            "daily_comment": daily_comment,
+            "regression_alert": list(reg_alert) if reg_alert is not None else None,
+            "alert_marker": alert_marker,
+            "ensure_pages": bool(flamegraph_rel_docs),
+            "target_issue_repo": args.target_issue_repo,
+        }
+        pending_list = _load_pending_notifications(pending_notif_path)
+        pending_list.append(pending_entry)
+        _save_pending_notifications(pending_notif_path, pending_list)
+
+        if flamegraph_rel_docs:
+            ensure_github_pages(cfg["tracker"]["repo"], token)
         pub = publish_to_upstream_issue(
             cfg=cfg,
             month_str=month_str,
@@ -2027,10 +2211,18 @@ def main() -> int:
             token=token,
             regression_alert=reg_alert,
             target_repo_override=args.target_issue_repo,
-            date_str=date_str,
-            alert_marker=f"<!-- mooncake-bench-tracker:alert:{base_sha}..{head_sha} -->",
+            date_str=archive_key,
+            alert_marker=alert_marker,
         )
+        remaining = [
+            it for it in _load_pending_notifications(pending_notif_path)
+            if it.get("tracker_sha") != tracker_sha or it.get("comment_key") != archive_key
+        ]
+        _save_pending_notifications(pending_notif_path, remaining)
         print(f"[daily] published upstream issue: {json.dumps(pub)}", flush=True)
+    elif flamegraph_rel_docs:
+        ensure_github_pages(cfg["tracker"]["repo"], token)
+        print(f"[daily] skipped upstream issue publish (no_issue={args.no_issue})", flush=True)
     else:
         print(f"[daily] skipped upstream issue publish (no_issue={args.no_issue})", flush=True)
 

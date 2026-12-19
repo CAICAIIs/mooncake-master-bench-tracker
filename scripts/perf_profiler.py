@@ -10,6 +10,7 @@ import bisect
 import html
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -227,7 +228,7 @@ def scrape_prometheus_metrics(metrics_port: int) -> dict[str, float] | None:
         body = resp.read().decode("utf-8", errors="replace")
         if resp.status != 200:
             return None
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return None
     finally:
         conn.close()
@@ -243,7 +244,9 @@ def scrape_prometheus_metrics(metrics_port: int) -> dict[str, float] | None:
         if "{" in raw_name:
             continue
         try:
-            out[raw_name] = float(raw_val)
+            parsed_val = float(raw_val)
+            if math.isfinite(parsed_val):
+                out[raw_name] = parsed_val
         except ValueError:
             continue
     return out
@@ -508,17 +511,21 @@ def run_observed_pass(
             start_new_session=True,
         )
 
+    def _metric_int(metrics: dict[str, float], key: str) -> int:
+        val = metrics.get(key, 0.0)
+        return int(val) if math.isfinite(val) else 0
+
     def _capture_snapshot(*, record_util: bool = True) -> None:
         nonlocal next_thp
         rss, hwm = parse_proc_status_rss(mproc.pid)
         metrics = scrape_prometheus_metrics(metrics_port)
         if metrics is None:
             return
-        keys = int(metrics.get("master_key_count", 0.0))
-        alloc = int(metrics.get("master_allocated_bytes", 0.0))
-        cap = int(metrics.get("master_total_capacity_bytes", 0.0))
-        af = int(metrics.get("master_put_start_alloc_failures_total", 0.0))
-        pa = int(metrics.get("master_put_start_partial_allocations_total", 0.0))
+        keys = _metric_int(metrics, "master_key_count")
+        alloc = _metric_int(metrics, "master_allocated_bytes")
+        cap = _metric_int(metrics, "master_total_capacity_bytes")
+        af = _metric_int(metrics, "master_put_start_alloc_failures_total")
+        pa = _metric_int(metrics, "master_put_start_partial_allocations_total")
         snapshots.append((rss, hwm, keys, alloc, cap, af, pa))
         if record_util and cap > 0:
             in_flight_util_samples.append((alloc, cap))
@@ -538,12 +545,18 @@ def run_observed_pass(
                 next_thp = time.monotonic() + 1
             points.append(point)
 
+    poll_errors: list[BaseException] = []
+
     def _poll_loop() -> None:
-        while not stop_poll.is_set():
-            if mproc.poll() is not None:
-                break
-            _capture_snapshot()
-            stop_poll.wait(0.10)
+        try:
+            while not stop_poll.is_set():
+                if mproc.poll() is not None:
+                    break
+                _capture_snapshot()
+                stop_poll.wait(0.10)
+        except BaseException as exc:
+            poll_errors.append(exc)
+            stop_poll.set()
 
     poll_thread = threading.Thread(target=_poll_loop, daemon=True)
     try:
@@ -565,6 +578,8 @@ def run_observed_pass(
         poll_thread.join(timeout=5.0)
         if poll_thread.is_alive():
             raise RuntimeError("telemetry sampler did not stop before final snapshot")
+        if poll_errors:
+            raise RuntimeError(f"telemetry sampler failed during run: {poll_errors[0]}") from poll_errors[0]
         if mproc.poll() is None:
             _capture_snapshot(record_util=False)
 
@@ -646,7 +661,12 @@ def run_observed_pass(
     if timeline:
         from scripts.timeline import align
 
-        summary["timeline"] = align(summary["bench_result"], points, intervals)
+        summary["timeline"] = align(
+            summary["bench_result"],
+            points,
+            intervals,
+            evict_unpaired=max(0, int(evict.get("evict_passes", 0)) - int(evict.get("evict_timed_passes", 0))),
+        )
     if sampler_so is not None and (sampler_dir / "samples.bin").is_file():
         summary["sampler_dir"] = str(sampler_dir)
     (out_dir / "telemetry.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

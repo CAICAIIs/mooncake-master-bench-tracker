@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import requests
@@ -212,7 +212,7 @@ def _assert_no_symlink_target(repo_root: Path, rel: str) -> Path:
 
 
 def _parse_history_keys(raw_text: str) -> tuple[set[str], int]:
-    dates: set[str] = set()
+    keys: set[str] = set()
     count = 0
     for line in raw_text.splitlines():
         line = line.strip()
@@ -220,10 +220,10 @@ def _parse_history_keys(raw_text: str) -> tuple[set[str], int]:
             continue
         row = json.loads(line)
         count += 1
-        d = row.get("date")
-        if isinstance(d, str) and d:
-            dates.add(d)
-    return dates, count
+        key = row.get("run_id") or row.get("date")
+        if isinstance(key, str) and key:
+            keys.add(key)
+    return keys, count
 
 
 def _verify_history_preserves_committed(
@@ -267,6 +267,7 @@ def push_tracker_artifacts(
     artifact_paths: list[str] | None = None,
     source_root: Path | None = None,
     dry_run: bool = False,
+    delete_paths: list[str] | None = None,
 ) -> str:
     """Publish validated artifact files from `source_root` (default `repo_root`)
     atomically to the tracker repository via GitHub Git Data REST API.
@@ -419,12 +420,15 @@ def push_tracker_artifacts(
     parent_commit_resp.raise_for_status()
     base_tree_sha = parent_commit_resp.json()["tree"]["sha"]
 
-    if not validated:
+    if not validated and not delete_paths:
         print(f"[publish] no artifact changes to publish (HEAD={parent_sha[:9]})", flush=True)
         return parent_sha
 
     tree_entries: list[dict[str, Any]] = []
+    seen_upload_paths: set[str] = set()
+    normalized_deletes: list[str] = []
     for rel, fpath in validated:
+        seen_upload_paths.add(rel)
         raw_bytes = fpath.read_bytes()
         blob_resp = _api_request(
             "POST",
@@ -443,6 +447,20 @@ def push_tracker_artifacts(
                 "mode": "100644",
                 "type": "blob",
                 "sha": blob_resp.json()["sha"],
+            }
+        )
+    for del_rel in (delete_paths or []):
+        del_norm = str(PurePosixPath(del_rel))
+        if del_norm in seen_upload_paths or not del_norm.startswith("reports/latest/charts/"):
+            continue
+        _validate_artifact_path(repo_root, del_norm)
+        normalized_deletes.append(del_norm)
+        tree_entries.append(
+            {
+                "path": del_norm,
+                "mode": "100644",
+                "type": "blob",
+                "sha": None,
             }
         )
 
@@ -662,6 +680,12 @@ def push_tracker_artifacts(
                 install_err = exc
 
         if patch_confirmed and install_err is None:
+            for del_rel in normalized_deletes:
+                try:
+                    del_target = _assert_no_symlink_target(repo_root, del_rel)
+                    del_target.unlink(missing_ok=True)
+                except OSError:
+                    pass
             # Non-destructively advance local HEAD & index to new_commit_sha.
             # Retry fetch across mirrors (skip backoff sleeps if termination signal arrived).
             try:
@@ -897,13 +921,13 @@ class GitHubIssueClient:
         return resp.json()
 
     def find_daily_comment(
-        self, issue_number: int, date_str: str, author: str | None = None
+        self, issue_number: int, comment_key: str, author: str | None = None
     ) -> dict[str, Any] | None:
         comments = _iter_paginated(
             f"{self.base}/issues/{issue_number}/comments", self.headers, params={"per_page": 100}
         )
-        hidden_marker = f"<!-- mooncake-bench-tracker:daily:{date_str} -->"
-        legacy_marker = f"A/B Report — `{date_str}`"
+        hidden_marker = f"<!-- mooncake-bench-tracker:daily:{comment_key} -->"
+        legacy_marker = f"A/B Report — `{comment_key}`"
         for item in comments:
             if author and (item.get("user") or {}).get("login") != author:
                 continue

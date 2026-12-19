@@ -69,9 +69,9 @@ def _ab_tables(profiles: dict[str, Any]) -> str:
             f"| `{name}` | {p['amplify']} | {badge} | "
             f"{p['base_ops_per_sec']:.1f} → {p['cur_ops_per_sec']:.1f} ({_pct(p['ops_delta_pct'])}{spread_s}) | "
             f"{p['base_keys_per_sec']:.0f} → {p['cur_keys_per_sec']:.0f} ({_pct(p['keys_delta_pct'])}) | "
-            f"{p['cur_put_p50_ms']:.2f} / {p['cur_put_p99_ms']:.2f} ({_pct(p['put_p50_delta_pct'])} / {_pct(p['put_p99_delta_pct'])}) | "
-            f"{p['cur_get_p50_ms']:.2f} / {p['cur_get_p99_ms']:.2f} ({_pct(p['get_p50_delta_pct'])} / {_pct(p['get_p99_delta_pct'])}) | "
-            f"{p['cur_exist_p50_ms']:.2f} / {p['cur_exist_p99_ms']:.2f} ({_pct(p['exist_p50_delta_pct'])} / {_pct(p['exist_p99_delta_pct'])}) |"
+            f"{_num(p.get('cur_put_p50_ms'))} / {_num(p.get('cur_put_p99_ms'))} ({_pct(p['put_p50_delta_pct'])} / {_pct(p['put_p99_delta_pct'])}) | "
+            f"{_num(p.get('cur_get_p50_ms'))} / {_num(p.get('cur_get_p99_ms'))} ({_pct(p['get_p50_delta_pct'])} / {_pct(p['get_p99_delta_pct'])}) | "
+            f"{_num(p.get('cur_exist_p50_ms'))} / {_num(p.get('cur_exist_p99_ms'))} ({_pct(p['exist_p50_delta_pct'])} / {_pct(p['exist_p99_delta_pct'])}) |"
         )
 
     lines.extend(
@@ -91,7 +91,7 @@ def _ab_tables(profiles: dict[str, Any]) -> str:
                     f"{_num(p.get('cur_evict_pass_max_ms'), '{:.1f}')} "
                     f"({_pct(p.get('evict_max_delta_pct'))})"
                 )
-            elif p.get("cur_evict_passes", 0) == 0:
+            elif p.get("cur_evict_passes") == 0:
                 ev_cell = "0 passes"
             else:
                 ev_cell = "N/A"
@@ -232,9 +232,19 @@ def _latency_2d_section(
     profile = latency_2d.get("profile", "fast25-toolagent")
     scales = latency_2d.get("scales") or []
     loads = latency_2d.get("loads") or []
+    if "scale_loads" in latency_2d and isinstance(latency_2d["scale_loads"], dict):
+        desc = "; ".join(f"{s}: {', '.join(ls)}" for s, ls in latency_2d["scale_loads"].items())
+        header_line = (
+            f"`{profile}` runs at {desc}. "
+            "Both builds use the same replay speed. Max runs unpaced."
+        )
+    else:
+        header_line = (
+            f"`{profile}` runs at {', '.join(scales)} keys and {', '.join(loads)} target loads. "
+            "Both builds use the same replay speed. Max runs unpaced."
+        )
     rows = [
-        f"`{profile}` runs at {', '.join(scales)} keys and {', '.join(loads)} target loads. "
-        "Both builds use the same replay speed. Max runs unpaced.",
+        header_line,
         "",
         "| Key Scale | Target | `--speed` | Measured Ops/s (base → cur) | Error vs target (base → cur) | Put p50 / p99 ms (cur, Δp99) | Get p50 / p99 ms (cur, Δp99) | Missed Deadlines (base → cur) |",
         "| :--- | :---: | :---: | :--- | :--- | :--- | :--- | :--- |",
@@ -322,7 +332,8 @@ def render_daily_comment(
     compare_url = (
         f"https://github.com/{upstream}/compare/{run_record['base_sha']}...{run_record['head_sha']}"
     )
-    marker = f"<!-- mooncake-bench-tracker:daily:{run_record['date']} -->"
+    comment_key = run_record.get("comment_key") or run_record.get("archive_key") or run_record["date"]
+    marker = f"<!-- mooncake-bench-tracker:daily:{comment_key} -->"
 
     header = [
         marker,

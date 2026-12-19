@@ -568,11 +568,17 @@ def generate_latency_2d_charts(
         (ax_get, "Get p99 Latency (Scale × Target Load)", "cur_get_p99_ms", "get_p99_delta_pct"),
     ]
     def heat_label(cell: dict[str, Any], delta_key: str) -> str:
+        if cell.get("comparable") is False:
+            return "incomparable"
+        op = delta_key.split("_")[0]
+        cur_ops_n = cell.get("op_samples", {}).get(op)
+        base_ops_n = cell.get("base_op_samples", {}).get(op)
+        if cur_ops_n == 0 or base_ops_n == 0:
+            return "no samples"
         if cell.get("off_target"):
             return "off target"
         if "paired_p99" not in cell:  # Historical reports predate paired runs.
             return ""
-        op = delta_key.split("_")[0]
         bounds = cell["paired_p99"].get(op, {}).get("ci95_pct")
         if not bounds:
             return "no CI"
@@ -638,21 +644,22 @@ def generate_latency_2d_charts(
                 if ci_bounds and len(ci_bounds) == 2:
                     lo, hi = ci_bounds
                     ci_txt = f"[{lo:+.1f},{hi:+.1f}]%" if max(abs(lo), abs(hi)) < 100 else f"[{lo:+.0f},{hi:+.0f}]%"
-                    foot_str = f"{ops_str} · {ci_txt}" if ops_str else ci_txt
+                    foot_str = f"{ops_str} · CI {ci_txt}" if ops_str else f"CI {ci_txt}"
                 else:
                     foot_str = ops_str
                 sub_fg = "#f3f4f6" if fg == "#ffffff" else "#374151"
+                med_str = f"Med {d_str}" if math.isfinite(delta) else "N/A"
                 if label:
                     ax.text(c_i, r_i - 0.25, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=9.8, fontweight="bold", color=fg)
-                    ax.text(c_i, r_i - 0.02, d_str if math.isfinite(delta) else "N/A", ha="center", va="center", fontsize=8.4, fontweight="bold", color=fg)
-                    ax.text(c_i, r_i + 0.17, f"({label})", ha="center", va="center", fontsize=7.4, color=sub_fg)
+                    ax.text(c_i, r_i - 0.02, med_str, ha="center", va="center", fontsize=8.0, fontweight="bold", color=fg)
+                    ax.text(c_i, r_i + 0.17, f"({label})", ha="center", va="center", fontsize=7.2, color=sub_fg)
                     if foot_str:
-                        ax.text(c_i, r_i + 0.36, foot_str, ha="center", va="center", fontsize=6.6 if ci_bounds else 7.4, color=sub_fg)
+                        ax.text(c_i, r_i + 0.36, foot_str, ha="center", va="center", fontsize=6.1 if ci_bounds else 7.4, color=sub_fg)
                 else:
                     ax.text(c_i, r_i - 0.19, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=10.2, fontweight="bold", color=fg)
-                    ax.text(c_i, r_i + 0.08, f"({d_str})", ha="center", va="center", fontsize=9.0, fontweight="bold", color=fg)
+                    ax.text(c_i, r_i + 0.08, f"({med_str})", ha="center", va="center", fontsize=8.6, fontweight="bold", color=fg)
                     if foot_str:
-                        ax.text(c_i, r_i + 0.34, foot_str, ha="center", va="center", fontsize=6.8 if ci_bounds else 7.8, color=sub_fg)
+                        ax.text(c_i, r_i + 0.34, foot_str, ha="center", va="center", fontsize=6.4 if ci_bounds else 7.8, color=sub_fg)
 
     fig.suptitle(
         f"Mooncake Master — 2D Scale × Load Latency Matrix ({profile}: {base_short} → {head_short})",
@@ -664,7 +671,15 @@ def generate_latency_2d_charts(
     if im_ref is not None:
         cbar_ax = fig.add_axes([0.91, 0.18, 0.018, 0.64])
         cbar = fig.colorbar(im_ref, cax=cbar_ax)
-        cbar.set_label("A/B Latency Δ% (green = faster, red = slower)", fontsize=9.0, color="#374151")
+        cbar.set_label("Median Δ% (green = faster, red = slower)", fontsize=9.0, color="#374151")
+    fig.text(
+        0.487,
+        0.04,
+        "Cell middle: Median P99 Δ%  |  Footer: Throughput · Paired-mean 95% CI",
+        ha="center",
+        fontsize=8.2,
+        color="#4b5563",
+    )
     heatmap_path = out_dir / "latency_2d_heatmap.png"
     fig.savefig(heatmap_path)
     plt.close(fig)

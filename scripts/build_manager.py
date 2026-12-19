@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -188,22 +189,36 @@ class BuildManager:
             "http.version=HTTP/1.1",
         ]
         if not (self.src_dir / ".git").exists():
+            if self.src_dir.exists() and any(self.src_dir.iterdir()):
+                raise RuntimeError(
+                    f"Upstream source dir {self.src_dir} exists, is non-empty, and has no .git directory; "
+                    "refusing to delete pre-existing files."
+                )
             clone_err: Exception | None = None
-            for url in urls:
-                print(f"[build] cloning {url} -> {self.src_dir}", flush=True)
-                try:
-                    _run(
-                        ["git", *git_http_opts, "clone", "--no-checkout", url, str(self.src_dir)],
-                        timeout=300,
-                    )
-                    clone_err = None
-                    break
-                except Exception as exc:
-                    clone_err = exc
-                    shutil.rmtree(self.src_dir, ignore_errors=True)
-                    print(f"[build] clone from {url} failed ({exc}); trying fallback...", flush=True)
-            if clone_err is not None:
-                raise RuntimeError(f"All upstream clone URLs failed; last error: {clone_err}")
+            tmp_clone = Path(tempfile.mkdtemp(prefix=".mooncake-clone-", dir=str(self.src_dir.parent)))
+            try:
+                for url in urls:
+                    print(f"[build] cloning {url} -> {tmp_clone}", flush=True)
+                    try:
+                        shutil.rmtree(tmp_clone, ignore_errors=True)
+                        _run(
+                            ["git", *git_http_opts, "clone", "--no-checkout", url, str(tmp_clone)],
+                            timeout=300,
+                        )
+                        clone_err = None
+                        break
+                    except Exception as exc:
+                        clone_err = exc
+                        shutil.rmtree(tmp_clone, ignore_errors=True)
+                        print(f"[build] clone from {url} failed ({exc}); trying fallback...", flush=True)
+                if clone_err is not None:
+                    raise RuntimeError(f"All upstream clone URLs failed; last error: {clone_err}")
+                if self.src_dir.exists():
+                    self.src_dir.rmdir()
+                os.replace(tmp_clone, self.src_dir)
+            finally:
+                if tmp_clone.exists():
+                    shutil.rmtree(tmp_clone, ignore_errors=True)
 
         last_err: Exception | None = None
         for round_idx in range(1, max(1, max_rounds) + 1):

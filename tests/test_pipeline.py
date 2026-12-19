@@ -1470,15 +1470,34 @@ class TestPipeline(unittest.TestCase):
         )
         self.assertEqual(_compute_peak_util_pct([]), (None, None, 0))
 
-        # Verify upsert_history_atomic deduplicates same date even when base/head differ,
-        # and _build_series_points collapses duplicate consecutive (head_date, head_short) points.
+        # Verify distinct run_ids on the same date are BOTH preserved in history
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "history.jsonl"
+            r1 = _sample_run(verdict="regression")
+            r1["date"] = "2026-12-15"
+            r1["run_id"] = "daily-20261215-114810-a_vs_b"
+            r2 = _sample_run(verdict="inconclusive")
+            r2["date"] = "2026-12-15"
+            r2["run_id"] = "daily-20261215-230008-b_vs_c"
+            upsert_history_atomic(hp, r1)
+            rows = upsert_history_atomic(hp, r2)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r["run_id"] for r in rows], [r1["run_id"], r2["run_id"]])
+            # Updating the same run_id replaces in place
+            r2_upd = dict(r2, overall_verdict="pass")
+            rows2 = upsert_history_atomic(hp, r2_upd)
+            self.assertEqual(len(rows2), 2)
+            self.assertEqual(rows2[1]["overall_verdict"], "pass")
+
+        # Verify upsert_history_atomic preserves distinct run_ids on the same date,
+        # while _build_series_points collapses duplicate consecutive (head_date, head_short) points.
         with tempfile.TemporaryDirectory() as td:
             h_dedup = Path(td) / "dedup.jsonl"
             r1 = _sample_run(verdict="pass", date="2026-12-12", base="aaaa111100000000", head="bbbb222200000000")
             r2 = _sample_run(verdict="pass", date="2026-12-12", base="bbbb222200000000", head="bbbb222200000000")
             upsert_history_atomic(h_dedup, r1)
             rows = upsert_history_atomic(h_dedup, r2)
-            self.assertEqual(len(rows), 1)
+            self.assertEqual(len(rows), 2)
             labels, pts = _build_series_points([r1, r2])
             self.assertEqual(len(labels), 2)
             self.assertEqual(len(pts), 2)
@@ -1834,9 +1853,62 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual([c["status"] for c in res_skip["cells"]], ["ok", "ok", "skipped", "ok"])
             self.assertNotIn("200M` (`amplify=200`) | `30k`", _latency_2d_section(res_skip, collapsible=False))
             generate_latency_2d_charts(res_skip, Path(td) / "skip")
+            # Invalid string `loads: "Max"` must raise instead of silently skipping all loads
+            bench_cfg_2d["latency_2d"]["scales"][1]["loads"] = "Max"
+            with self.assertRaisesRegex(ValueError, "non-empty list"):
+                run_latency_2d_matrix(fake_art, fake_art, bench_cfg_2d, "a", "b", Path(td) / "bad", 21500)
+            bench_cfg_2d["latency_2d"]["scales"][1]["loads"] = ["BOGUS"]
+            with self.assertRaisesRegex(ValueError, "unknown load"):
+                run_latency_2d_matrix(fake_art, fake_art, bench_cfg_2d, "a", "b", Path(td) / "bad2", 21500)
+            bench_cfg_2d["latency_2d"]["scales"][1]["loads"] = ["Max"]
             bench_cfg_2d["latency_2d"]["runs"] = 2
             with self.assertRaisesRegex(ValueError, "positive odd"):
                 run_latency_2d_matrix(fake_art, fake_art, bench_cfg_2d, "a", "b", Path(td), 21300)
+
+    def test_review_fixes_safety_and_budget(self) -> None:
+        from unittest import mock
+        from scripts.run_daily import _lat_ms, _replay_pending_notifications, _save_pending_notifications, _load_pending_notifications
+
+        # P2-4: _lat_ms returns None when op sample count is 0 or latency missing
+        self.assertIsNone(_lat_ms({"get_ops": 0, "get_latency_us": {"p99": 0.0}}, "get", "p99"))
+        self.assertIsNone(_lat_ms({"get_ops": 10, "get_latency_us": {}}, "get", "p99"))
+        self.assertEqual(_lat_ms({"get_ops": 10, "get_latency_us": {"p99": 1250.0}}, "get", "p99"), 1.25)
+
+        # P1-3: sync_upstream refuses to delete pre-existing non-empty dir without .git
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            src = work / "mooncake-src"
+            src.mkdir(parents=True)
+            keep = src / "keep.txt"
+            keep.write_text("do-not-delete", encoding="utf-8")
+            cfg = {
+                "paths": {
+                    "work_dir": str(work),
+                    "build_tmp_dir": str(work / "tmp"),
+                    "ccache_dir": str(work / "ccache"),
+                    "fetchcontent_dir": str(work / "fc"),
+                },
+                "upstream": {"url": "https://example.invalid/repo.git", "branch": "main"},
+                "build": {"build_type": "Release", "cxx_flags": "-O2", "c_flags": "-O2", "store_use_jemalloc": False, "jobs": 1},
+            }
+            bm = BuildManager(cfg)
+            with self.assertRaisesRegex(RuntimeError, "refusing to delete"):
+                bm.sync_upstream()
+            self.assertTrue(keep.is_file())
+            self.assertEqual(keep.read_text(encoding="utf-8"), "do-not-delete")
+
+        # P1-2: pending notification replay keeps failed items and removes succeeded ones
+        with tempfile.TemporaryDirectory() as td:
+            qpath = Path(td) / "pending.json"
+            items = [
+                {"tracker_sha": "aaa", "month_str": "2026-12", "comment_key": "2026-12-19", "tracking_body": "t", "daily_comment": "c", "regression_alert": None, "alert_marker": "m", "ensure_pages": False},
+                {"tracker_sha": "bbb", "month_str": "2026-12", "comment_key": "2026-12-19-230000", "tracking_body": "t2", "daily_comment": "c2", "regression_alert": None, "alert_marker": "m2", "ensure_pages": False},
+            ]
+            _save_pending_notifications(qpath, items)
+            with mock.patch("scripts.run_daily.publish_to_upstream_issue", side_effect=[{"ok": 1}, RuntimeError("transient")]):
+                _replay_pending_notifications(qpath, {"tracker": {"repo": "o/r"}}, "tok")
+            left = _load_pending_notifications(qpath)
+            self.assertEqual([x["tracker_sha"] for x in left], ["bbb"])
 
 
 if __name__ == "__main__":

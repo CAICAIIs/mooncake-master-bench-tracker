@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 
-def align(bench: dict, points: list, intervals: list) -> dict:
+def align(bench: dict, points: list, intervals: list, *, evict_unpaired: int = 0) -> dict:
     start = bench["timeline_epoch_us"] / 1_000_000
     duration = bench["seconds"]
     windows = bench["timeline"]
@@ -40,6 +40,7 @@ def align(bench: dict, points: list, intervals: list) -> dict:
         "samples": samples, "growth_intervals": growth,
         "growth_available": sum(p["growth"] is not None for p in points) >= 2,
         "eviction_intervals": evictions,
+        "eviction_unpaired_count": int(evict_unpaired),
     }
 
 
@@ -94,8 +95,12 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
             notes.append("同期观测到扩容" if zh else "Growth observed")
         if any(a < end and b > sec for a, b, *_ in evictions):
             notes.append("同期有驱逐" if zh else "Eviction overlapped")
-        elif evictions:
-            notes.append("热点窗口未见驱逐" if zh else "No eviction during hotspot")
+        elif evictions or data.get("eviction_unpaired_count", 0):
+            unpaired = int(data.get("eviction_unpaired_count", 0))
+            note = "热点窗口未见已计时驱逐" if zh else "No timed eviction overlap observed"
+            if unpaired > 0:
+                note += f"（{unpaired} 轮未配对）" if zh else f" ({unpaired} unpaired)"
+            notes.append(note)
         if count < 100:
             notes.append(f"仅 {count} 个样本" if zh else f"Small sample (n={count})")
         label(.043, .855, title, ink, 19, True)
