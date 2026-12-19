@@ -536,19 +536,29 @@ def generate_latency_2d_charts(
     base_short = str(latency_2d.get("base_short", "base"))
     head_short = str(latency_2d.get("head_short", "head"))
 
-    # ── Chart 1: Faceted Throughput-Latency Curves (2 rows: Put p99, Get p99; cols = scales) ──
-    n_scales = len(scales)
+    # ── Chart 1: Faceted Throughput-Latency Curves (only scales with >=2 ok load points) ──
+    curve_scales = [
+        s
+        for s in scales
+        if sum(1 for ld in loads if (cell_map.get((s, ld)) or {}).get("status") == "ok") >= 2
+    ]
+    if not curve_scales:
+        curve_scales = list(scales)
+    curve_cells = [
+        c for c in valid_cells if str(c.get("scale_label")) in set(curve_scales)
+    ]
+    n_scales = len(curve_scales)
     fig, axes = plt.subplots(
         2,
         n_scales,
-        figsize=(max(11.5, 4.8 * n_scales), 7.6),
-        dpi=150,
+        figsize=(max(9.6, 5.2 * n_scales), 6.8),
+        dpi=160,
         squeeze=False,
     )
 
     all_ops = [
         v
-        for c in valid_cells
+        for c in curve_cells
         for v in (_as_float(c.get("base_ops_per_sec")), _as_float(c.get("cur_ops_per_sec")))
         if math.isfinite(v) and v > 0
     ]
@@ -564,13 +574,13 @@ def generate_latency_2d_charts(
     for row_idx, (row_title, bk, ck, ylabel) in enumerate(row_specs):
         row_vals = [
             v
-            for c in valid_cells
+            for c in curve_cells
             for v in (_as_float(c.get(bk)), _as_float(c.get(ck)))
             if math.isfinite(v) and v >= 0
         ]
         ymax = (max(row_vals) * 1.22) if row_vals else 10.0
 
-        for col_idx, slabel in enumerate(scales):
+        for col_idx, slabel in enumerate(curve_scales):
             ax = axes[row_idx][col_idx]
             base_pts: list[tuple[float, float]] = []
             cur_pts: list[tuple[float, float]] = []
