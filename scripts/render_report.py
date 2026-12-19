@@ -255,6 +255,8 @@ def _latency_2d_section(
         slabel = c.get("scale_label", "?")
         llabel = c.get("load_label", "?")
         spd = c.get("speed", 0)
+        if c.get("status") == "skipped":
+            continue
         if c.get("status") != "ok":
             rows.append(f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | INVALID | N/A | N/A | N/A | N/A |")
             continue

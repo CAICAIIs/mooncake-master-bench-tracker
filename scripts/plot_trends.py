@@ -617,7 +617,8 @@ def generate_latency_2d_charts(
             for c_i, llabel in enumerate(loads):
                 c = cell_map.get((slabel, llabel))
                 if not c or c.get("status") != "ok":
-                    ax.text(c_i, r_i, "N/A", ha="center", va="center", fontsize=9.5, color="#6b7280")
+                    na_text = "—" if (c and c.get("status") == "skipped") else "N/A"
+                    ax.text(c_i, r_i, na_text, ha="center", va="center", fontsize=9.5, color="#6b7280")
                     continue
                 cur_ms = _as_float(c.get(val_k))
                 delta = _as_float(c.get(delta_k))

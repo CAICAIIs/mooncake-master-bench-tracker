@@ -1019,10 +1019,23 @@ def run_latency_2d_matrix(
             "eviction_high_watermark_ratio": float(sc["eviction_high_watermark_ratio"]),
             "allow_eviction": bool(sc.get("allow_eviction", True)),
         }
+        allowed_loads = {str(x) for x in sc["loads"]} if "loads" in sc else None
         for ld in loads_cfg:
             llabel = str(ld["label"])
             target_ops = float(ld["target_ops_per_sec"])
             spd = compute_orthogonal_speed(target_ops, amp, ops_per_clone_per_speed)
+            if allowed_loads is not None and llabel not in allowed_loads:
+                cells.append(
+                    {
+                        "scale_label": slabel,
+                        "amplify": amp,
+                        "load_label": llabel,
+                        "target_ops_per_sec": int(target_ops),
+                        "speed": spd,
+                        "status": "skipped",
+                    }
+                )
+                continue
 
             if (
                 spd == 0

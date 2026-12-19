@@ -1814,6 +1814,26 @@ class TestPipeline(unittest.TestCase):
             self.assertIn("-5.00% → +5.00% |", table)
             self.assertIn("42 → 42 |", table)
             generate_latency_2d_charts(res_2d, Path(td))
+            bench_cfg_2d["latency_2d"]["scales"][1]["loads"] = ["Max"]
+            with mock.patch(
+                "scripts.run_daily.run_ab_profile",
+                side_effect=[("pass", fake_rep, fake_rep, {}), ("pass", fake_rep, fake_rep, {})],
+            ) as m_ab_skip:
+                res_skip = run_latency_2d_matrix(
+                    base_art=fake_art,
+                    head_art=fake_art,
+                    bench_cfg=bench_cfg_2d,
+                    base_short="d29059c0",
+                    head_short="7472d4ea",
+                    work_dir=Path(td) / "skip",
+                    base_port=21400,
+                    existing_profile_summaries=existing_main,
+                )
+            self.assertEqual(m_ab_skip.call_count, 2)
+            assert res_skip is not None
+            self.assertEqual([c["status"] for c in res_skip["cells"]], ["ok", "ok", "skipped", "ok"])
+            self.assertNotIn("200M` (`amplify=200`) | `30k`", _latency_2d_section(res_skip, collapsible=False))
+            generate_latency_2d_charts(res_skip, Path(td) / "skip")
             bench_cfg_2d["latency_2d"]["runs"] = 2
             with self.assertRaisesRegex(ValueError, "positive odd"):
                 run_latency_2d_matrix(fake_art, fake_art, bench_cfg_2d, "a", "b", Path(td), 21300)

@@ -128,6 +128,9 @@ benchmark:
         segment_bytes: 21474836480
         eviction_high_watermark_ratio: 0.80
         allow_eviction: true
+        # Paced 200M cells take ~85 min and have ±45%..±200% CI due to eviction/growth stalls;
+        # keep only unpaced Max here (reused at zero cost from the main A/B gate).
+        loads: ["Max"]
     loads:
       - label: "30k"
         target_ops_per_sec: 30000
