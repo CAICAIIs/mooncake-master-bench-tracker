@@ -21,6 +21,7 @@ from unittest import mock
 from scripts.build_manager import BuildArtifact, BuildManager, sanitized_subprocess_env
 from scripts.llm_triage import build_compact_llm_payload, deterministic_triage
 from scripts.perf_profiler import (
+    _compute_peak_util_pct,
     _compute_sync_bytes_per_key,
     _read_samples_bin,
     analyze_folded_pair,
@@ -1457,6 +1458,17 @@ class TestPipeline(unittest.TestCase):
         ]
         self.assertEqual(_compute_sync_bytes_per_key(snaps), 1252.5)
         self.assertIsNone(_compute_sync_bytes_per_key([]))
+        # Partial mount / teardown unmount samples (< peak_cap) must not fabricate >100% util
+        self.assertEqual(
+            _compute_peak_util_pct([(100, 1000), (805, 1000), (2361, 1000 - 500)]),
+            (80.5, None, 0),
+        )
+        # Genuine steady-state >100% reading at peak_cap stays visible and counted
+        self.assertEqual(
+            _compute_peak_util_pct([(800, 1000), (1045, 1000)]),
+            (104.5, 104.5, 1),
+        )
+        self.assertEqual(_compute_peak_util_pct([]), (None, None, 0))
 
         # Verify upsert_history_atomic deduplicates same date even when base/head differ,
         # and _build_series_points collapses duplicate consecutive (head_date, head_short) points.
@@ -1778,12 +1790,19 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(res_2d["cells"][0]["cur_put_p99_ms"], 4.1)
             off, unpaced, boundary, reused = res_2d["cells"]
             self.assertTrue(reused["reused_main_gate"])
+            self.assertFalse(reused["off_target"])
+            self.assertIsNone(reused["base_missed_deadlines"])
+            self.assertEqual(reused["base_runs_ops_per_sec"], [])
             self.assertTrue(off["off_target"])
             self.assertEqual(off["cur_target_error_pct"], 0)
             self.assertEqual(off["worst_target_error_pct"], 26.37)
+            self.assertEqual(off["worst_target_error_side"], "cur")
+            self.assertEqual(off["base_runs_ops_per_sec"], [31000.0, 31500.0, 31500.0])
+            self.assertEqual(off["cur_runs_ops_per_sec"], [29900.0, 30000.0, 37911.0])
             self.assertEqual(off["base_ops_per_sec"], 31500)
             self.assertEqual(off["cur_missed_deadlines"], 42)
             self.assertIsNone(unpaced["base_target_error_pct"])
+            self.assertIsNone(unpaced["worst_target_error_side"])
             self.assertFalse(unpaced["off_target"])
             self.assertFalse(boundary["off_target"])
             table = _latency_2d_section(res_2d, collapsible=False)
@@ -1791,8 +1810,9 @@ class TestPipeline(unittest.TestCase):
             self.assertIn("-6.00% [-8.00%, -4.00%]", table)
             self.assertIn("+0.00% [-24.84%, +24.84%]", table)
             self.assertIn("CI unavailable", table)
-            self.assertIn("+5.00% → +0.00% **Off target** (worst +26.37%)", table)
+            self.assertIn("+5.00% → +0.00% **Off target** (worst +26.37%) [cur]", table)
             self.assertIn("-5.00% → +5.00% |", table)
+            self.assertIn("42 → 42 |", table)
             generate_latency_2d_charts(res_2d, Path(td))
             bench_cfg_2d["latency_2d"]["runs"] = 2
             with self.assertRaisesRegex(ValueError, "positive odd"):

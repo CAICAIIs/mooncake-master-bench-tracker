@@ -1038,6 +1038,9 @@ def run_latency_2d_matrix(
                     f"[2d] reusing main A/B gate result for ({slabel}, {llabel}, speed=0)",
                     flush=True,
                 )
+                gs = existing.get("gate_summary") or {}
+                b_runs = gs.get("runs_ops_base")
+                c_runs = gs.get("runs_ops_cur")
                 cells.append(
                     {
                         "scale_label": slabel,
@@ -1048,6 +1051,15 @@ def run_latency_2d_matrix(
                         "status": "ok",
                         "reused_main_gate": True,
                         "paired_p99": existing.get("paired_p99", {}),
+                        "off_target": False,
+                        "worst_target_error_pct": None,
+                        "worst_target_error_side": None,
+                        "base_target_error_pct": None,
+                        "cur_target_error_pct": None,
+                        "base_missed_deadlines": None,
+                        "cur_missed_deadlines": None,
+                        "base_runs_ops_per_sec": [round(float(r), 2) for r in b_runs] if isinstance(b_runs, list) else [],
+                        "cur_runs_ops_per_sec": [round(float(r), 2) for r in c_runs] if isinstance(c_runs, list) else [],
                         "base_ops_per_sec": existing.get("base_ops_per_sec"),
                         "cur_ops_per_sec": existing.get("cur_ops_per_sec"),
                         "base_keys_per_sec": existing.get("base_keys_per_sec"),
@@ -1117,11 +1129,17 @@ def run_latency_2d_matrix(
             # runs, while completed_ops_per_second can come from a single run.
             b_ops = float(b_json["ops_per_second"])
             c_ops = float(c_json["ops_per_second"])
-            rates = b_json.get("runs_ops_per_second", [b_ops]) + c_json.get("runs_ops_per_second", [c_ops])
-            worst = max(rates, key=lambda rate: abs(rate - target_ops))
+            b_rates = [float(r) for r in b_json.get("runs_ops_per_second", [b_ops])]
+            c_rates = [float(r) for r in c_json.get("runs_ops_per_second", [c_ops])]
+            candidates = [("base", r) for r in b_rates] + [("cur", r) for r in c_rates]
+            worst_side, worst = max(candidates, key=lambda item: abs(item[1] - target_ops))
             off_target = target_ops > 0 and abs(worst - target_ops) * 100 > tolerance * target_ops
             if off_target:
-                print(f"[2d] off target ({slabel}, {llabel}): {b_ops:.0f} → {c_ops:.0f} ops/s", flush=True)
+                print(
+                    f"[2d] off target ({slabel}, {llabel}): {b_ops:.0f} → {c_ops:.0f} ops/s "
+                    f"(worst {worst_side}={worst:.0f})",
+                    flush=True,
+                )
             b_keys = float(b_json.get("keys_per_second", 0.0))
             c_keys = float(c_json.get("keys_per_second", 0.0))
             b_put50, c_put50 = _lat_ms(b_json, "put", "p50"), _lat_ms(c_json, "put", "p50")
@@ -1141,10 +1159,13 @@ def run_latency_2d_matrix(
                     "paired_p99": _paired_p99(b_json, c_json, runs),
                     "off_target": off_target,
                     "worst_target_error_pct": pct_delta(target_ops, worst),
+                    "worst_target_error_side": worst_side if target_ops > 0 else None,
                     "base_target_error_pct": pct_delta(target_ops, b_ops),
                     "cur_target_error_pct": pct_delta(target_ops, c_ops),
                     "base_missed_deadlines": b_json.get("missed_deadlines"),
                     "cur_missed_deadlines": c_json.get("missed_deadlines"),
+                    "base_runs_ops_per_sec": [round(r, 2) for r in b_rates],
+                    "cur_runs_ops_per_sec": [round(r, 2) for r in c_rates],
                     "base_ops_per_sec": round(b_ops, 2),
                     "cur_ops_per_sec": round(c_ops, 2),
                     "base_keys_per_sec": round(b_keys, 1),

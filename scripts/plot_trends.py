@@ -629,40 +629,29 @@ def generate_latency_2d_charts(
                 d_str = f"{d_disp:+.1f}%" if math.isfinite(delta) else "N/A"
                 ops_str = f"{cur_ops / 1000.0:.0f}k/s" if math.isfinite(cur_ops) else ""
                 fg = "#ffffff" if (math.isfinite(delta) and abs(min(max(delta, -25.0), 25.0)) >= 16.0) else "#111827"
-                if label := heat_label(c, delta_k):
-                    d_str = label
+                label = heat_label(c, delta_k)
+                if label:
                     fg = "#111827"
+                op_name = delta_k.split("_")[0]
+                ci_bounds = c.get("paired_p99", {}).get(op_name, {}).get("ci95_pct")
+                if ci_bounds and len(ci_bounds) == 2:
+                    lo, hi = ci_bounds
+                    ci_txt = f"[{lo:+.1f},{hi:+.1f}]%" if max(abs(lo), abs(hi)) < 100 else f"[{lo:+.0f},{hi:+.0f}]%"
+                    foot_str = f"{ops_str} · {ci_txt}" if ops_str else ci_txt
+                else:
+                    foot_str = ops_str
                 sub_fg = "#f3f4f6" if fg == "#ffffff" else "#374151"
-                ax.text(
-                    c_i,
-                    r_i - 0.16,
-                    f"{cur_ms:.2f} ms",
-                    ha="center",
-                    va="center",
-                    fontsize=10.5,
-                    fontweight="bold",
-                    color=fg,
-                )
-                ax.text(
-                    c_i,
-                    r_i + 0.11,
-                    f"({d_str})",
-                    ha="center",
-                    va="center",
-                    fontsize=9.0,
-                    fontweight="bold",
-                    color=fg,
-                )
-                if ops_str:
-                    ax.text(
-                        c_i,
-                        r_i + 0.34,
-                        ops_str,
-                        ha="center",
-                        va="center",
-                        fontsize=7.8,
-                        color=sub_fg,
-                    )
+                if label:
+                    ax.text(c_i, r_i - 0.25, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=9.8, fontweight="bold", color=fg)
+                    ax.text(c_i, r_i - 0.02, d_str if math.isfinite(delta) else "N/A", ha="center", va="center", fontsize=8.4, fontweight="bold", color=fg)
+                    ax.text(c_i, r_i + 0.17, f"({label})", ha="center", va="center", fontsize=7.4, color=sub_fg)
+                    if foot_str:
+                        ax.text(c_i, r_i + 0.36, foot_str, ha="center", va="center", fontsize=6.6 if ci_bounds else 7.4, color=sub_fg)
+                else:
+                    ax.text(c_i, r_i - 0.19, f"{cur_ms:.2f} ms", ha="center", va="center", fontsize=10.2, fontweight="bold", color=fg)
+                    ax.text(c_i, r_i + 0.08, f"({d_str})", ha="center", va="center", fontsize=9.0, fontweight="bold", color=fg)
+                    if foot_str:
+                        ax.text(c_i, r_i + 0.34, foot_str, ha="center", va="center", fontsize=6.8 if ci_bounds else 7.8, color=sub_fg)
 
     fig.suptitle(
         f"Mooncake Master — 2D Scale × Load Latency Matrix ({profile}: {base_short} → {head_short})",

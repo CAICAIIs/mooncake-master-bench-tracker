@@ -236,8 +236,8 @@ def _latency_2d_section(
         f"`{profile}` runs at {', '.join(scales)} keys and {', '.join(loads)} target loads. "
         "Both builds use the same replay speed. Max runs unpaced.",
         "",
-        "| Key Scale | Target | `--speed` | Measured Ops/s (base → cur) | Error vs target (base → cur) | Put p50 / p99 ms (cur, Δp99) | Get p50 / p99 ms (cur, Δp99) |",
-        "| :--- | :---: | :---: | :--- | :--- | :--- | :--- |",
+        "| Key Scale | Target | `--speed` | Measured Ops/s (base → cur) | Error vs target (base → cur) | Put p50 / p99 ms (cur, Δp99) | Get p50 / p99 ms (cur, Δp99) | Missed Deadlines (base → cur) |",
+        "| :--- | :---: | :---: | :--- | :--- | :--- | :--- | :--- |",
     ]
     if "target_tolerance_pct" in latency_2d:
         rows[0] += (
@@ -256,7 +256,7 @@ def _latency_2d_section(
         llabel = c.get("load_label", "?")
         spd = c.get("speed", 0)
         if c.get("status") != "ok":
-            rows.append(f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | INVALID | N/A | N/A | N/A |")
+            rows.append(f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | INVALID | N/A | N/A | N/A | N/A |")
             continue
         b_ops = _num(c.get("base_ops_per_sec"), "{:,.0f}")
         c_ops = _num(c.get("cur_ops_per_sec"), "{:,.0f}")
@@ -267,6 +267,19 @@ def _latency_2d_section(
                 error += " **Off target**"
                 if "worst_target_error_pct" in c:
                     error += f" (worst {_pct(c['worst_target_error_pct'])})"
+                    if c.get("worst_target_error_side"):
+                        error += f" [{c['worst_target_error_side']}]"
+        def _fmt_count(val: Any) -> str:
+            if val is None or isinstance(val, bool):
+                return "—"
+            n = float(val)
+            if n >= 1_000_000:
+                return f"{n / 1_000_000:.2f}M"
+            if n >= 1_000:
+                return f"{n / 1_000:.0f}k"
+            return f"{int(n)}"
+        b_md, c_md = c.get("base_missed_deadlines"), c.get("cur_missed_deadlines")
+        missed = "—" if (b_md is None and c_md is None) else f"{_fmt_count(b_md)} → {_fmt_count(c_md)}"
         put_s = f"{_num(c.get('cur_put_p50_ms'), '{:.2f}')} / {_num(c.get('cur_put_p99_ms'), '{:.2f}')} ({_pct(c.get('put_p99_delta_pct'))})"
         get_s = f"{_num(c.get('cur_get_p50_ms'), '{:.2f}')} / {_num(c.get('cur_get_p99_ms'), '{:.2f}')} ({_pct(c.get('get_p99_delta_pct'))})"
         if paired:
@@ -280,7 +293,7 @@ def _latency_2d_section(
             get_s += interval("get")
         rows.append(
             f"| `{slabel}` (`amplify={c.get('amplify')}`) | `{llabel}` | `{spd}` | "
-            f"{b_ops} → {c_ops} | {error} | {put_s} | {get_s} |"
+            f"{b_ops} → {c_ops} | {error} | {put_s} | {get_s} | {missed} |"
         )
     body = "\n".join(rows)
     if not collapsible:

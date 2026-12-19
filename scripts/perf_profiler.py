@@ -371,6 +371,31 @@ def _wait_ready(metrics_port: int, proc: subprocess.Popen[Any], timeout_s: float
     raise RuntimeError(f"mooncake_master did not become ready on metrics port {metrics_port}")
 
 
+def _compute_peak_util_pct(
+    util_samples: list[tuple[int, int]],
+) -> tuple[float | None, float | None, int]:
+    """Compute peak utilization % from in-flight ``(alloc_bytes, cap_bytes)`` pairs.
+
+    Filters to full-capacity samples (``cap == max_cap``) so partial mount at
+    startup and segment unmount at teardown cannot fabricate >100% ratios from
+    non-atomic ``master_allocated_bytes`` / ``master_total_capacity_bytes``
+    scrapes. Any genuine steady-state >100% reading is preserved verbatim and
+    counted in ``util_over_100_samples``.
+    """
+    valid = [(alloc, cap) for alloc, cap in util_samples if cap > 0]
+    if not valid:
+        return None, None, 0
+    peak_cap = max(cap for _, cap in valid)
+    steady = [alloc / cap * 100.0 for alloc, cap in valid if cap == peak_cap]
+    raw_all = [alloc / cap * 100.0 for alloc, cap in valid]
+    raw_peak = round(max(raw_all), 2)
+    steady_peak = round(max(steady), 2)
+    over_100 = sum(1 for v in steady if v > 100.0)
+    if over_100 > 0:
+        return steady_peak, raw_peak, over_100
+    return steady_peak, None, 0
+
+
 def _compute_sync_bytes_per_key(
     snapshots: list[tuple[int, int, int, int, int, int, int]]
 ) -> float | None:
@@ -468,6 +493,8 @@ def run_observed_pass(
     stop_poll = threading.Event()
     # Store synchronized (rss_bytes, hwm_bytes, key_count, alloc_bytes, cap_bytes, alloc_fail, partial_alloc)
     snapshots: list[tuple[int, int, int, int, int, int, int]] = []
+    # Keep (alloc, cap) strictly from in-flight snapshots (never post-exit unmount).
+    in_flight_util_samples: list[tuple[int, int]] = []
     run_year = datetime.now().year
     points = []
     next_thp = 0.0
@@ -481,7 +508,7 @@ def run_observed_pass(
             start_new_session=True,
         )
 
-    def _capture_snapshot() -> None:
+    def _capture_snapshot(*, record_util: bool = True) -> None:
         nonlocal next_thp
         rss, hwm = parse_proc_status_rss(mproc.pid)
         metrics = scrape_prometheus_metrics(metrics_port)
@@ -493,6 +520,8 @@ def run_observed_pass(
         af = int(metrics.get("master_put_start_alloc_failures_total", 0.0))
         pa = int(metrics.get("master_put_start_partial_allocations_total", 0.0))
         snapshots.append((rss, hwm, keys, alloc, cap, af, pa))
+        if record_util and cap > 0:
+            in_flight_util_samples.append((alloc, cap))
         if timeline:
             point = {"time": time.time(), "rss_bytes": rss or None, "keys": metrics.get("master_key_count"),
                      "growth": metrics.get("tracker_slot_growth_total")}
@@ -537,7 +566,7 @@ def run_observed_pass(
         if poll_thread.is_alive():
             raise RuntimeError("telemetry sampler did not stop before final snapshot")
         if mproc.poll() is None:
-            _capture_snapshot()
+            _capture_snapshot(record_util=False)
 
         # Flush SIGPROF sampler via SIGUSR1 before terminating master.
         sampler_flushed = False
@@ -585,8 +614,7 @@ def run_observed_pass(
         # Synchronized B/key computed as median across the peak-key crest snapshots
         # (same-timestamp RSS / key_count within 98% of peak_keys).
         sync_bpk = _compute_sync_bytes_per_key(snapshots)
-        util_vals = [s[3] / s[4] * 100.0 for s in snapshots if s[4] > 0]
-        peak_util = round(max(util_vals), 2) if util_vals else None
+        peak_util, peak_util_raw, util_over_100 = _compute_peak_util_pct(in_flight_util_samples)
         alloc_fail = max(s[5] for s in snapshots)
         partial_alloc = max(s[6] for s in snapshots)
     else:
@@ -594,6 +622,8 @@ def run_observed_pass(
         peak_keys = 0
         sync_bpk = None
         peak_util = None
+        peak_util_raw = None
+        util_over_100 = 0
         alloc_fail = None
         partial_alloc = None
 
@@ -608,6 +638,9 @@ def run_observed_pass(
         "partial_alloc": partial_alloc,
         **evict,
     }
+    if util_over_100 > 0:
+        summary["util_over_100_samples"] = util_over_100
+        summary["peak_util_raw_pct"] = peak_util_raw
     if result_file.is_file():
         summary["bench_result"] = json.loads(result_file.read_text(encoding="utf-8"))
     if timeline:

@@ -95,7 +95,7 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
         if any(a < end and b > sec for a, b, *_ in evictions):
             notes.append("同期有驱逐" if zh else "Eviction overlapped")
         elif evictions:
-            notes.append("未记录到同期驱逐" if zh else "No eviction logged")
+            notes.append("热点窗口未见驱逐" if zh else "No eviction during hotspot")
         if count < 100:
             notes.append(f"仅 {count} 个样本" if zh else f"Small sample (n={count})")
         label(.043, .855, title, ink, 19, True)
