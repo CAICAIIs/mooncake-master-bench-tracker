@@ -138,6 +138,10 @@ def _overview(fig, data, duration, peak, span, focus, profile, sha, colors, zh):
         events.text(duration / 2, 1.5, "缺测" if zh else "Unavailable", ha="center", va="center", color=muted)
     if not evictions:
         events.text(duration / 2, .5, "无已记录区间" if zh else "No timed passes", ha="center", va="center", color=muted)
+    else:
+        events.text(.012, .50, f"{len(evictions)} 次" if zh else f"{len(evictions)} timed",
+                    transform=events.get_yaxis_transform(), ha="left", va="center",
+                    fontsize=8.5, color="#92400e", weight="bold")
     label(.113, .026, "回放时间（秒）" if zh else "Replay time (seconds)", size=10)
     label(.872, .026, "色块标记事件发生的时段" if zh else "Colored marks show event intervals", size=10, ha="right")
 
