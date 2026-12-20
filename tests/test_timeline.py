@@ -67,7 +67,18 @@ class TestTimeline(unittest.TestCase):
             self.assertIn("3.0×", labels)
             self.assertIn("Peak precedes 1 eviction pass", labels)
             plot(data, "fixture", "test", Path("detail.png"), detail=True)
-            self.assertEqual(len(save.call_args.args[0].axes), 5)
+            detail_fig = save.call_args.args[0]
+            self.assertEqual(len(detail_fig.axes), 5)
+            self.assertEqual(detail_fig.axes[1].get_yscale(), "linear")
+
+            burst_data = dict(
+                data,
+                growth_intervals=[(0.0, 0.2, 3077), (1.5, 1.7, 42)],
+            )
+            plot(burst_data, "fixture", "test", Path("detail-log.png"), detail=True)
+            burst_fig = save.call_args.args[0]
+            self.assertEqual(burst_fig.axes[1].get_yscale(), "log")
+            self.assertTrue(any("(log)" in t.get_text() for t in burst_fig.texts))
 
     def test_diagnostic_isolation(self):
         builder = Mock()

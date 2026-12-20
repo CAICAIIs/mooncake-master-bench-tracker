@@ -6,6 +6,7 @@ security, pagination, and visualization invariants.
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import struct
@@ -1445,7 +1446,16 @@ class TestPipeline(unittest.TestCase):
                 # run_ab_profile unlinks gate.json first, so simulate invalid exit cleanly
                 # while still verifying cmd arguments passed to runner_script.
                 run_ab_profile(art, art, pcfg, bcfg, out_dir, 51200)
-            self.assertIn("--stop-timeout=15", captured_cmd)
+            self.assertIn("--stop-timeout=3", captured_cmd)
+
+            captured_cmd.clear()
+            with mock.patch("scripts.run_daily.subprocess.Popen", side_effect=_fake_popen):
+                run_ab_profile(art, art, pcfg, dict(bcfg, stop_timeout_sec=5), out_dir, 51200)
+            self.assertIn("--stop-timeout=5", captured_cmd)
+
+            for bad_timeout in (0, -1, True, float("nan")):
+                with self.assertRaises(ValueError):
+                    run_ab_profile(art, art, pcfg, dict(bcfg, stop_timeout_sec=bad_timeout), out_dir, 51200)
 
     def test_30_day_charts_regression_guards_and_compact_llm_payload(self) -> None:
         self.assertLessEqual(len(_select_tick_indices(31, max_ticks=7)), 7)
@@ -1809,6 +1819,10 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(res_2d["cells"][0]["cur_put_p99_ms"], 4.1)
             off, unpaced, boundary, reused = res_2d["cells"]
             self.assertTrue(reused["reused_main_gate"])
+            self.assertTrue(reused["comparable"])
+            self.assertIsNone(reused["read_evicted_verdict"])
+            self.assertEqual(reused["base_op_samples"], {})
+            self.assertEqual(reused["op_samples"], {})
             self.assertFalse(reused["off_target"])
             self.assertIsNone(reused["base_missed_deadlines"])
             self.assertEqual(reused["base_runs_ops_per_sec"], [])
@@ -1864,6 +1878,144 @@ class TestPipeline(unittest.TestCase):
             bench_cfg_2d["latency_2d"]["runs"] = 2
             with self.assertRaisesRegex(ValueError, "positive odd"):
                 run_latency_2d_matrix(fake_art, fake_art, bench_cfg_2d, "a", "b", Path(td), 21300)
+
+    def test_tracker_polish_fixes(self) -> None:
+        from unittest import mock
+        from scripts.plot_trends import _resolve_trend_annotations
+
+        # 1. Reused main-gate cell inherits read_evicted_verdict / comparable / op_samples
+        fake_art = mock.MagicMock()
+        bench_cfg_2d = {
+            "speed": 0,
+            "latency_2d": {
+                "enabled": True,
+                "profile": "fast25-toolagent",
+                "runs": 3,
+                "ops_per_clone_per_speed": 0.632,
+                "scales": [
+                    {"label": "200M", "amplify": 200, "segment_bytes": 1, "eviction_high_watermark_ratio": 0.8, "allow_eviction": True, "loads": ["Max"]},
+                ],
+                "loads": [{"label": "Max", "target_ops_per_sec": 0}],
+            },
+        }
+        existing_incomp = {
+            "fast25-toolagent": {
+                "amplify": 200,
+                "segment_bytes": 1,
+                "eviction_high_watermark_ratio": 0.8,
+                "runs": 3,
+                "allow_eviction": True,
+                "base_op_samples": {"put": 1000, "get": 2000},
+                "op_samples": {"put": 1005, "get": 1995},
+                "gate_summary": {"read_evicted_verdict": "regression"},
+                "paired_p99": {},
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            res = run_latency_2d_matrix(
+                fake_art, fake_art, bench_cfg_2d, "aaaa", "bbbb", Path(td), 21300,
+                existing_profile_summaries=existing_incomp,
+            )
+            assert res is not None
+            cell = res["cells"][0]
+            self.assertTrue(cell["reused_main_gate"])
+            self.assertFalse(cell["comparable"])
+            self.assertEqual(cell["read_evicted_verdict"], "regression")
+            self.assertEqual(cell["base_op_samples"], {"put": 1000, "get": 2000})
+            self.assertEqual(cell["op_samples"], {"put": 1005, "get": 1995})
+
+        # 2. Heatmap leaves uncertain (CI spans 0) cells uncolored (NaN in image array)
+        lat2d_sig = {
+            "profile": "fast25-toolagent",
+            "base_short": "aaaa",
+            "head_short": "bbbb",
+            "runs_per_cell": 3,
+            "scales": ["64M"],
+            "loads": ["30k", "Max"],
+            "cells": [
+                {
+                    "scale_label": "64M", "amplify": 64, "load_label": "30k",
+                    "target_ops_per_sec": 30000, "speed": 742, "status": "ok",
+                    "comparable": True, "off_target": False,
+                    "base_ops_per_sec": 30000.0, "cur_ops_per_sec": 30000.0,
+                    "base_put_p99_ms": 5.0, "cur_put_p99_ms": 6.0, "put_p99_delta_pct": 20.0,
+                    "base_get_p99_ms": 1.0, "cur_get_p99_ms": 1.2, "get_p99_delta_pct": 20.0,
+                    "paired_p99": {
+                        "put": {"mean_pct": 20.0, "ci95_pct": [-10.0, 50.0]},  # uncertain
+                        "get": {"mean_pct": 20.0, "ci95_pct": [15.0, 25.0]},   # significant
+                    },
+                },
+                {
+                    "scale_label": "64M", "amplify": 64, "load_label": "Max",
+                    "target_ops_per_sec": 0, "speed": 0, "status": "ok",
+                    "comparable": True, "off_target": False,
+                    "base_ops_per_sec": 120000.0, "cur_ops_per_sec": 120000.0,
+                    "base_put_p99_ms": 8.0, "cur_put_p99_ms": 8.2, "put_p99_delta_pct": 2.5,
+                    "base_get_p99_ms": 1.6, "cur_get_p99_ms": 1.7, "get_p99_delta_pct": 6.25,
+                    "paired_p99": {
+                        "put": {"mean_pct": 2.5, "ci95_pct": [1.0, 4.0]},      # significant
+                        "get": {"mean_pct": 6.25, "ci95_pct": [-5.0, 17.5]},   # uncertain
+                    },
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td, mock.patch("matplotlib.figure.Figure.savefig", autospec=True) as save:
+            import numpy as np
+
+            generate_latency_2d_charts(lat2d_sig, Path(td))
+            heat_fig = save.call_args_list[-1].args[0]
+            put_arr = heat_fig.axes[0].images[0].get_array()
+            get_arr = heat_fig.axes[1].images[0].get_array()
+            self.assertTrue(np.ma.is_masked(put_arr[0, 0]) or math.isnan(float(put_arr[0, 0])))
+            self.assertAlmostEqual(float(put_arr[0, 1]), 2.5)
+            self.assertAlmostEqual(float(get_arr[0, 0]), 20.0)
+            self.assertTrue(np.ma.is_masked(get_arr[0, 1]) or math.isnan(float(get_arr[0, 1])))
+
+        # 3. Recent Runs table disambiguates same-date runs and mismatched head_date
+        r_normal = _sample_run(verdict="pass", date="2026-12-16", base="1111111100000000", head="2222222200000000")
+        r_normal["head_date"] = "2026-12-16"
+        r_normal["timestamp"] = "2026-12-16T23:00:10+08:00"
+        r_catchup = _sample_run(verdict="inconclusive", date="2026-12-19", base="2222222200000000", head="3333333300000000")
+        r_catchup["head_date"] = "2026-12-18"
+        r_catchup["timestamp"] = "2026-12-19T00:26:48+08:00"
+        r_nightly = _sample_run(verdict="pass", date="2026-12-19", base="3333333300000000", head="4444444400000000")
+        r_nightly["head_date"] = "2026-12-19"
+        r_nightly["timestamp"] = "2026-12-19T23:00:06+08:00"
+        r_nightly["archive_key"] = "2026-12-19-230006"
+        body = render_tracking_issue_body("2026-12", r_nightly, [r_normal, r_catchup, r_nightly], {})
+        self.assertIn("| `2026-12-16` |", body)
+        self.assertIn("| `2026-12-19 00:26` (head `12-18`) |", body)
+        self.assertIn("| `2026-12-19 23:00` |", body)
+
+        # 4. Trend chart annotations resolve by head_short / date / interpolation and ignore out-of-range
+        pts = [
+            {"date": "2026-12-14", "sha": "aaaa1111", "run_id": None},
+            {"date": "2026-12-16", "sha": "bbbb2222", "run_id": "r1"},
+            {"date": "2026-12-19", "sha": "cccc3333", "run_id": "r2"},
+        ]
+        xs = [0.0, 2.0, 5.0]
+        resolved = _resolve_trend_annotations(
+            [
+                {"head_short": "bbbb2222", "label": "PR #1"},
+                {"date": "2026-12-17", "label": "Midpoint"},
+                {"date": "2026-12-25", "label": "Future ignored"},
+            ],
+            pts,
+            xs,
+        )
+        self.assertEqual(resolved, [(2.0, "PR #1"), (3.0, "Midpoint")])
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "history.jsonl"
+            for r in (r_normal, r_catchup, r_nightly):
+                upsert_history_atomic(hp, r)
+            out = generate_trend_charts(
+                hp,
+                Path(td) / "charts",
+                annotations=[{"head_short": "44444444", "label": "PR #6678: TCP pool"}],
+            )
+            self.assertEqual(set(out.keys()), {"throughput", "latency", "memory_eviction"})
+            for p in out.values():
+                self.assertGreater(p.stat().st_size, 5000)
 
     def test_review_fixes_safety_and_budget(self) -> None:
         from unittest import mock

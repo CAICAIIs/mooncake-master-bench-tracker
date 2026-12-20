@@ -60,8 +60,15 @@ benchmark:
   eviction_worker_threads: 16
   clone_spread_us: 1000
   rpc_timeout_ms: 60000
+  # 200M-key master single-threaded teardown exceeds 15s and hits SIGKILL anyway;
+  # keep SIGTERM grace short so 70+ launches per nightly run do not waste ~15 min.
+  stop_timeout_sec: 3
   runner_timeout_sec: 14400
   bench_timeout_sec: 3600
+  # Optional milestone vertical reference lines on trend charts, e.g.:
+  #   - date: "2026-12-21"        # or head_short: "abcd1234" / run_id: "..."
+  #     label: "PR #6678: TCP RPC pool"
+  trend_annotations: []
   # Keep RPC (21100+) and metrics (22100+) ports strictly below Linux's ephemeral range (32768-60999).
   base_port: 21100
   runs: 3

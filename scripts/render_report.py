@@ -546,6 +546,11 @@ def render_tracking_issue_body(
     lines.extend(["## Latest Snapshot", "", _ab_tables(latest_run["profiles"]), ""])
 
     recent = list(reversed(history_rows[-history_limit:]))
+    date_counts: dict[str, int] = {}
+    for r in recent:
+        d_key = str(r.get("date") or "")
+        date_counts[d_key] = date_counts.get(d_key, 0) + 1
+
     lines.extend(
         [
             f"## Recent Runs (Last {len(recent)})",
@@ -566,8 +571,20 @@ def render_tracking_issue_body(
         rep_link = (
             f"[REPORT.md](https://github.com/{tracker}/blob/{tracker_branch}/{rep_rel})" if rep_rel else "—"
         )
+        run_date = str(r["date"])
+        date_label = run_date
+        if date_counts.get(run_date, 0) > 1:
+            ts = str(r.get("timestamp") or "")
+            if "T" in ts and len(ts) >= 16:
+                date_label = f"{run_date} {ts[11:16]}"
+            elif r.get("archive_key") and str(r["archive_key"]) != run_date:
+                date_label = str(r["archive_key"])
+        head_date = str(r.get("head_date") or "")
+        date_cell = f"`{date_label}`"
+        if head_date and head_date != run_date and len(head_date) >= 10:
+            date_cell += f" (head `{head_date[5:10]}`)"
         lines.append(
-            f"| `{r['date']}` | [`{r['base_short']}..{r['head_short']}`]({cmp_u}) | "
+            f"| {date_cell} | [`{r['base_short']}..{r['head_short']}`]({cmp_u}) | "
             f"{len(r.get('store_commits', []))} | {rbadge} | {ops_d} | {p99_d} | {bpk} | {rep_link} |"
         )
 

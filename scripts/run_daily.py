@@ -843,6 +843,12 @@ def run_ab_profile(
     }
 
     eff_speed = int(speed_override) if speed_override is not None else int(bench_cfg["speed"])
+    raw_stop_timeout = bench_cfg.get("stop_timeout_sec", 3)
+    if isinstance(raw_stop_timeout, bool):
+        raise ValueError("stop_timeout_sec must be a positive finite number")
+    stop_timeout = float(raw_stop_timeout)
+    if not math.isfinite(stop_timeout) or stop_timeout <= 0:
+        raise ValueError("stop_timeout_sec must be a positive finite number")
     cmd = [
         sys.executable,
         str(head_art.runner_script),
@@ -867,7 +873,7 @@ def run_ab_profile(
         f"--current-port={base_port + 1}",
         f"--base-metrics-port={base_port + 1000}",
         f"--current-metrics-port={base_port + 1001}",
-        "--stop-timeout=15",
+        f"--stop-timeout={stop_timeout:g}",
         f"--bench-timeout={int(bench_cfg.get('bench_timeout_sec', 3600))}",
         "--allow-eviction" if profile_cfg["allow_eviction"] else "--no-allow-eviction",
     ]
@@ -1148,6 +1154,19 @@ def run_latency_2d_matrix(
                 gs = existing.get("gate_summary") or {}
                 b_runs = gs.get("runs_ops_base")
                 c_runs = gs.get("runs_ops_cur")
+                ev_verdict = gs.get("read_evicted_verdict")
+                comparable = ev_verdict in (None, "pass")
+                base_op_samples = dict(existing.get("base_op_samples") or {})
+                if existing.get("op_samples") is not None:
+                    cur_op_samples = dict(existing["op_samples"])
+                else:
+                    op_metrics = gs.get("op_metrics") or {}
+                    cur_op_samples = {
+                        op: int(op_metrics[op]["samples"])
+                        for op in ("put", "get")
+                        if isinstance((op_metrics.get(op) or {}).get("samples"), (int, float))
+                        and not isinstance((op_metrics.get(op) or {}).get("samples"), bool)
+                    }
                 cells.append(
                     {
                         "scale_label": slabel,
@@ -1157,6 +1176,10 @@ def run_latency_2d_matrix(
                         "speed": 0,
                         "status": "ok",
                         "reused_main_gate": True,
+                        "comparable": comparable,
+                        "read_evicted_verdict": ev_verdict,
+                        "base_op_samples": base_op_samples,
+                        "op_samples": cur_op_samples,
                         "paired_p99": existing.get("paired_p99", {}),
                         "off_target": False,
                         "worst_target_error_pct": None,
@@ -1557,12 +1580,25 @@ def _extract_profile_summary(
         "runs_ops_cur": cur.get("runs_ops_per_second", []),
     }
 
+    base_op_samples = {
+        op: int(base[f"{op}_ops"])
+        for op in ("put", "get")
+        if isinstance(base.get(f"{op}_ops"), (int, float)) and not isinstance(base.get(f"{op}_ops"), bool)
+    }
+    cur_op_samples = {
+        op: int(cur[f"{op}_ops"])
+        for op in ("put", "get")
+        if isinstance(cur.get(f"{op}_ops"), (int, float)) and not isinstance(cur.get(f"{op}_ops"), bool)
+    }
+
     return {
         "name": profile_cfg["name"],
         "segment_bytes": profile_cfg["segment_bytes"],
         "eviction_high_watermark_ratio": profile_cfg["eviction_high_watermark_ratio"],
         "runs": base.get("runs") if base.get("runs") == cur.get("runs") else None,
         "paired_p99": _paired_p99(base, cur, base.get("runs", 1)),
+        "base_op_samples": base_op_samples,
+        "op_samples": cur_op_samples,
         "amplify": int(profile_cfg["amplify"]),
         "allow_eviction": bool(profile_cfg["allow_eviction"]),
         "verdict": verdict,
@@ -2042,7 +2078,11 @@ def main() -> int:
         staged_history_path.write_bytes(history_path.read_bytes())
     updated_history = upsert_history_atomic(staged_history_path, run_record)
 
-    charts = generate_trend_charts(staged_history_path, charts_dir)
+    charts = generate_trend_charts(
+        staged_history_path,
+        charts_dir,
+        annotations=bench_cfg.get("trend_annotations"),
+    )
     if latency_2d_data:
         charts.update(generate_latency_2d_charts(latency_2d_data, charts_dir))
 

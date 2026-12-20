@@ -288,10 +288,34 @@ def plot(data: dict, profile: str, sha: str, path: Path, *, zh: bool = False, de
         if not evictions:
             eviction.text(.5, .5, "无已记录区间" if zh else "No timed passes recorded",
                           transform=eviction.transAxes, ha="center", va="center", color=muted, fontsize=9)
-        text(.035, .438, "每次采样间的次数" if zh else "Count per scrape", 9)
+        growth_counts = [n for _, _, n in events]
+        use_log_growth = bool(growth_counts) and max(growth_counts) >= 100
+        text(
+            .035,
+            .438,
+            ("每次采样次数（对数）" if zh else "Count / scrape (log)")
+            if use_log_growth
+            else ("每次采样间的次数" if zh else "Count per scrape"),
+            9,
+        )
         if events:
-            growth.bar([(a + b) / 2 for a, b, _ in events], [n for _, _, n in events],
+            growth.bar([(a + b) / 2 for a, b, _ in events], growth_counts,
                        width=[b - a for a, b, _ in events], color=red, edgecolor=red, linewidth=1.5)
+            if use_log_growth:
+                from matplotlib.ticker import FixedLocator, FuncFormatter
+
+                max_n = max(growth_counts)
+                top = max_n * 1.8
+                growth.set_yscale("log")
+                growth.set_ylim(0.6, top)
+                ticks = [10**k for k in range(0, 7) if 1 <= 10**k <= top]
+                if len(ticks) > 4:
+                    ticks = [ticks[0], ticks[len(ticks) // 2], ticks[-1]]
+                growth.yaxis.set_major_locator(FixedLocator(ticks))
+                growth.yaxis.set_minor_locator(FixedLocator([]))
+                growth.yaxis.set_major_formatter(
+                    FuncFormatter(lambda v, _: f"{int(v / 1000)}k" if v >= 1000 else f"{int(v)}")
+                )
         else:
             growth.set_yticks([])
             growth.text(.5, .5, ("未观测到扩容" if zh else "No growth observed") if data["growth_available"]
@@ -317,7 +341,7 @@ def plot(data: dict, profile: str, sha: str, path: Path, *, zh: bool = False, de
                 label += " (N/A)"
             text(.035, y, ("━  " if axis is memory else "") + label, 9, color)
         text(.137, .272, "GiB", 9)
-        for ax in (memory, keys, growth):
+        for ax in (memory, keys) + (() if use_log_growth else (growth,)):
             ax.set_ylim(bottom=0)
         text(.035, .03, "回放时间（秒）" if zh else "Elapsed seconds", 10)
         path.parent.mkdir(parents=True, exist_ok=True)

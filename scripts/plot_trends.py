@@ -158,17 +158,37 @@ def _build_series_points(history: list[dict[str, Any]]) -> tuple[list[str], list
         head_date = first.get("head_date") or first["date"]
         labels.append(f"{base_date}\n{first['base_short']} (base)")
         labels.append(f"{head_date}\n{first['head_short']} (head)")
-        points.append({"date": base_date, "profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
-        points.append({"date": head_date, "profiles": {n: _extract_side(p, "cur") for n, p in first.get("profiles", {}).items()}})
+        points.append({
+            "date": base_date,
+            "sha": first.get("base_short"),
+            "run_id": None,
+            "profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()},
+        })
+        points.append({
+            "date": head_date,
+            "sha": first.get("head_short"),
+            "run_id": first.get("run_id"),
+            "profiles": {n: _extract_side(p, "cur") for n, p in first.get("profiles", {}).items()},
+        })
         return labels, points
 
     # Multi-day timeline: start with base anchor (explicitly marked), then each unique (head_date, head_short) point.
     labels.append(f"{base_date[5:]}\n{first['base_short']}\n(base)")
-    points.append({"date": base_date, "profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()}})
+    points.append({
+        "date": base_date,
+        "sha": first.get("base_short"),
+        "run_id": None,
+        "profiles": {n: _extract_side(p, "base") for n, p in first.get("profiles", {}).items()},
+    })
     for r in history:
         d = r.get("head_date") or r["date"]
         lbl = f"{d[5:]}\n{r['head_short']}"
-        pt = {"date": d, "profiles": {n: _extract_side(p, "cur") for n, p in r.get("profiles", {}).items()}}
+        pt = {
+            "date": d,
+            "sha": r.get("head_short"),
+            "run_id": r.get("run_id"),
+            "profiles": {n: _extract_side(p, "cur") for n, p in r.get("profiles", {}).items()},
+        }
         if labels and labels[-1] == lbl:
             points[-1] = pt
         else:
@@ -299,7 +319,7 @@ def _pad_ylim(ax: Any, vals: list[float], floor_zero: bool = True, *, zero_origi
 
 def _annotate_endpoints(
     ax: Any,
-    xs: list[int],
+    xs: list[float],
     series_items: list[tuple[list[float], str, str]],
     value_fmt: str,
 ) -> None:
@@ -308,20 +328,46 @@ def _annotate_endpoints(
     last_x = xs[-1]
     ymin, ymax = ax.get_ylim()
     yrange = max(ymax - ymin, 1e-9)
-    min_gap = yrange * 0.075
+    min_gap = yrange * 0.095
+    lo_bound = ymin + yrange * 0.04
+    hi_bound = ymax - yrange * 0.04
 
     entries = []
-    for ys, color, _ in series_items:
+    for idx, (ys, color, _) in enumerate(series_items):
         if ys and math.isfinite(ys[-1]):
-            entries.append([float(ys[-1]), float(ys[-1]), color])
-    entries.sort(key=lambda e: e[0])
-    for i in range(1, len(entries)):
-        if entries[i][1] - entries[i - 1][1] < min_gap:
-            entries[i][1] = entries[i - 1][1] + min_gap
+            entries.append([float(ys[-1]), float(ys[-1]), color, idx])
+    if not entries:
+        return
+    entries.sort(key=lambda e: (e[0], e[3]))
+
+    # Relax overlapping labels symmetrically within [lo_bound, hi_bound] so tight
+    # clusters (e.g. identical B/key values) spread evenly without crowding.
+    eff_gap = min(min_gap, (hi_bound - lo_bound) / max(len(entries) - 1, 1)) if len(entries) > 1 else min_gap
+    for _ in range(16):
+        moved = False
+        for i in range(1, len(entries)):
+            gap = entries[i][1] - entries[i - 1][1]
+            if gap < eff_gap:
+                shift = (eff_gap - gap) * 0.5
+                entries[i - 1][1] -= shift
+                entries[i][1] += shift
+                moved = True
+        if entries[0][1] < lo_bound:
+            entries[0][1] = lo_bound
+            for i in range(1, len(entries)):
+                if entries[i][1] < entries[i - 1][1] + eff_gap:
+                    entries[i][1] = entries[i - 1][1] + eff_gap
+        if entries[-1][1] > hi_bound:
+            entries[-1][1] = hi_bound
+            for i in range(len(entries) - 2, -1, -1):
+                if entries[i][1] > entries[i + 1][1] - eff_gap:
+                    entries[i][1] = entries[i + 1][1] - eff_gap
+        if not moved:
+            break
 
     span_x = max(xs[-1] - xs[0], 1.0) if len(xs) >= 2 else 1.0
     dx = span_x * 0.042
-    for raw_y, label_y, color in entries:
+    for raw_y, label_y, color, _ in entries:
         text = value_fmt(raw_y) if callable(value_fmt) else value_fmt.format(raw_y)
         if abs(label_y - raw_y) > yrange * 0.025:
             ax.plot(
@@ -346,6 +392,113 @@ def _annotate_endpoints(
         )
 
 
+def _resolve_trend_annotations(
+    annotations: list[dict[str, Any]] | None,
+    points: list[dict[str, Any]],
+    xs: list[float],
+) -> list[tuple[float, str]]:
+    """Map optional milestone annotations onto x positions within the plotted cohort."""
+    if not annotations or not points or len(points) != len(xs):
+        return []
+    days = [_parse_iso_day(pt.get("date")) for pt in points]
+    has_calendar = all(d is not None for d in days) and len(days) >= 2
+    d0 = days[0] if has_calendar else None
+    d_last = days[-1] if has_calendar else None
+
+    resolved: list[tuple[float, str]] = []
+    for raw in annotations:
+        if not isinstance(raw, dict):
+            continue
+        label = str(raw.get("label") or "").strip()
+        if not label:
+            continue
+        match_x: float | None = None
+        ann_run_id = str(raw.get("run_id") or "").strip()
+        ann_sha = str(raw.get("head_short") or raw.get("sha") or "").strip().lower()
+        ann_date = str(raw.get("date") or "").strip()[:10]
+
+        if ann_run_id:
+            for idx, pt in enumerate(points):
+                if pt.get("run_id") == ann_run_id:
+                    match_x = xs[idx]
+                    break
+        if match_x is None and ann_sha:
+            for idx, pt in enumerate(points):
+                pt_sha = str(pt.get("sha") or "").lower()
+                if pt_sha and (pt_sha.startswith(ann_sha) or ann_sha.startswith(pt_sha)):
+                    match_x = xs[idx]
+                    break
+        if match_x is None and ann_date:
+            for idx, pt in enumerate(points):
+                if str(pt.get("date") or "")[:10] == ann_date:
+                    match_x = xs[idx]
+                    break
+            if match_x is None and has_calendar and d0 is not None and d_last is not None:
+                ann_day = _parse_iso_day(ann_date)
+                if ann_day is not None and d0 <= ann_day <= d_last:
+                    # Interpolate between surrounding calendar points.
+                    for idx in range(len(days) - 1):
+                        lo_d, hi_d = days[idx], days[idx + 1]
+                        assert lo_d is not None and hi_d is not None
+                        if lo_d <= ann_day <= hi_d:
+                            if hi_d > lo_d:
+                                frac = (ann_day - lo_d) / (hi_d - lo_d)
+                                match_x = xs[idx] + frac * (xs[idx + 1] - xs[idx])
+                            else:
+                                match_x = xs[idx]
+                            break
+        if match_x is not None:
+            resolved.append((match_x, label))
+
+    resolved.sort(key=lambda item: item[0])
+    return resolved
+
+
+def _draw_trend_annotations(
+    axes: list[Any],
+    xs: list[float],
+    resolved: list[tuple[float, str]],
+) -> None:
+    if not resolved or not axes or not xs:
+        return
+    x_min, x_max = min(xs), max(xs)
+    x_mid = (x_min + x_max) * 0.5
+    span = max(x_max - x_min, 1.0)
+    for ax_idx, ax in enumerate(axes):
+        for ann_idx, (x_pos, label) in enumerate(resolved):
+            ax.axvline(
+                x_pos,
+                color="#475569",
+                linestyle="--",
+                linewidth=1.1,
+                alpha=0.72,
+                zorder=1,
+            )
+            if ax_idx == 0:
+                align_right = x_pos > x_mid
+                dx = -span * 0.02 if align_right else span * 0.02
+                y_frac = 0.96 - (ann_idx % 2) * 0.11
+                ax.text(
+                    x_pos + dx,
+                    y_frac,
+                    label,
+                    transform=ax.get_xaxis_transform(),
+                    ha="right" if align_right else "left",
+                    va="top",
+                    fontsize=7.6,
+                    fontweight="bold",
+                    color="#334155",
+                    bbox=dict(
+                        boxstyle="round,pad=0.22",
+                        facecolor="#f8fafc",
+                        edgecolor="#cbd5e1",
+                        alpha=0.92,
+                        linewidth=0.8,
+                    ),
+                    zorder=5,
+                )
+
+
 def _add_shared_legend(fig: Any, handles: list[Any], labels: list[str]) -> None:
     if not handles:
         return
@@ -365,7 +518,11 @@ def _add_shared_legend(fig: Any, handles: list[Any], labels: list[str]) -> None:
     )
 
 
-def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
+def generate_trend_charts(
+    history_path: Path,
+    out_dir: Path,
+    annotations: list[dict[str, Any]] | None = None,
+) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     history = _filter_latest_scale_cohort(load_history(history_path, max_points=30))
     labels, points = _build_series_points(history)
@@ -381,6 +538,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
                 profile_names.append(name)
 
     xs = _compute_x_positions(points)
+    resolved_annotations = _resolve_trend_annotations(annotations, points, xs)
     ms = 6 if len(xs) <= 10 else 4
     latest_run = history[-1]
     year_tag = str(latest_run.get("head_date") or latest_run.get("date") or "")[:4]
@@ -415,6 +573,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     _pad_ylim(ax2, [v for ys, _, _ in keys_series for v in ys], zero_origin=True)
     _annotate_endpoints(ax1, xs, ops_series, _fmt_compact_value)
     _annotate_endpoints(ax2, xs, keys_series, _fmt_compact_value)
+    _draw_trend_annotations([ax1, ax2], xs, resolved_annotations)
     _add_chart_header(fig, "Mooncake Master — Throughput Snapshot", f"Higher is better within each trace{sub_suffix}{date_note}")
     _add_shared_legend(fig, handles, leg_labels)
     fig.subplots_adjust(left=0.068, right=0.955, top=0.77, bottom=0.24, wspace=0.24)
@@ -451,6 +610,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
     _annotate_endpoints(ax1, xs, p99_s, "{:.2f}")
     _annotate_endpoints(ax2, xs, p50_s, "{:.2f}")
     _annotate_endpoints(ax3, xs, get99_s, "{:.2f}")
+    _draw_trend_annotations([ax1, ax2, ax3], xs, resolved_annotations)
     _add_chart_header(fig, "Mooncake Master — Latency Snapshot", f"Lower is better within each trace{sub_suffix}{date_note}")
     _add_shared_legend(fig, handles, leg_labels)
     fig.subplots_adjust(left=0.055, right=0.955, top=0.77, bottom=0.24, wspace=0.27)
@@ -493,6 +653,7 @@ def generate_trend_charts(history_path: Path, out_dir: Path) -> dict[str, Path]:
         ax3.text(0.5, 0.5, "N/A (no eviction)", ha="center", va="center", transform=ax3.transAxes, color="#6b7280")
     _annotate_endpoints(ax1, xs, bpk_s, "{:,.0f}")
     _annotate_endpoints(ax2, xs, rss_s, "{:.2f}")
+    _draw_trend_annotations([ax1, ax2, ax3], xs, resolved_annotations)
     _add_chart_header(fig, "Mooncake Master — Memory & Eviction Health", f"Lower is better within each trace{sub_suffix}{date_note}")
     _add_shared_legend(fig, handles, leg_labels)
     fig.subplots_adjust(left=0.055, right=0.955, top=0.77, bottom=0.24, wspace=0.27)
@@ -729,7 +890,7 @@ def generate_latency_2d_charts(
                 if not c or c.get("status") != "ok":
                     continue
                 lbl = heat_label(c, delta_k)
-                if lbl in ("incomparable", "off target", "no samples"):
+                if lbl in ("incomparable", "off target", "no samples", "uncertain", "no CI"):
                     continue
                 d = _as_float(c.get(delta_k))
                 if math.isfinite(d):
@@ -774,15 +935,21 @@ def generate_latency_2d_charts(
                 d_disp = 0.0 if (not math.isfinite(delta) or abs(delta) < 0.05) else delta
                 d_str = f"{d_disp:+.1f}%" if math.isfinite(delta) else "N/A"
                 label = heat_label(c, delta_k)
-                if label == "uncertain":
+                if label in ("uncertain", "no CI"):
                     ax.add_patch(
                         Rectangle(
                             (c_i - 0.5, r_i - 0.5), 1, 1,
-                            facecolor="none", edgecolor="#94a3b8", hatch="///", linewidth=0.0, alpha=0.22, zorder=2,
+                            facecolor="#f1f5f9", edgecolor="#ffffff", linewidth=2.0, zorder=1.5,
+                        )
+                    )
+                    ax.add_patch(
+                        Rectangle(
+                            (c_i - 0.5, r_i - 0.5), 1, 1,
+                            facecolor="none", edgecolor="#94a3b8", hatch="///", linewidth=0.0, alpha=0.35, zorder=2,
                         )
                     )
                 tinted_dark = (
-                    label not in ("incomparable", "off target", "no samples")
+                    label == ""
                     and math.isfinite(delta)
                     and abs(min(max(delta, -25.0), 25.0)) >= 16.0
                 )
@@ -811,7 +978,7 @@ def generate_latency_2d_charts(
     _add_chart_header(
         fig,
         f"Mooncake Master — 2D Latency Matrix ({profile}, n={runs_per_cell} pairs)",
-        f"{base_short} → {head_short}  ·  Hatched/~: 95% CI spans 0 (not sig.)  ·  Bottom: Paired-mean 95% CI  ·  \"not run\": skipped by design",
+        f"{base_short} → {head_short}  ·  Gray/hatched (~): 95% CI spans 0 (not sig.)  ·  Bottom: Paired-mean 95% CI  ·  \"not run\": skipped by design",
     )
     fig.subplots_adjust(left=0.105, right=0.885, top=0.78, bottom=0.16, wspace=0.22)
     if im_ref is not None:

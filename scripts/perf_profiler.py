@@ -609,9 +609,18 @@ def run_observed_pass(
         if poll_thread.is_alive():
             poll_thread.join(timeout=5.0)
         if mproc.poll() is None:
+            raw_stop_timeout = bench_cfg.get("stop_timeout_sec", 3)
+            stop_timeout = (
+                float(raw_stop_timeout)
+                if not isinstance(raw_stop_timeout, bool)
+                and isinstance(raw_stop_timeout, (int, float))
+                and math.isfinite(float(raw_stop_timeout))
+                and float(raw_stop_timeout) > 0
+                else 3.0
+            )
             try:
                 os.killpg(mproc.pid, signal.SIGTERM)
-                mproc.wait(timeout=15)
+                mproc.wait(timeout=stop_timeout)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 try:
                     os.killpg(mproc.pid, signal.SIGKILL)
