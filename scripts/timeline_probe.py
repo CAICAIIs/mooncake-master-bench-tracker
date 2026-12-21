@@ -70,18 +70,51 @@ def instrument(checkout: Path) -> None:
 
     # Observe completed bucket growth under the existing stripe lock. Exclude
     # initial allocation. No logging or extra clock calls in this critical path.
-    insert = "    const auto [it, created] = stripe.slots.try_emplace(std::string(key));"
-    route_text = _replace(route.read_text(), insert, """    const auto old_buckets = stripe.slots.bucket_count();
-""" + insert + """
+    # Support both PR #6502 IncrementalNodeMap (transparent key) and legacy
+    # std::unordered_map (std::string(key)); if upstream refactors ObjectRoute
+    # further, skip only the optional growth counter so P99/RSS/eviction
+    # timelines keep working with growth_available=False.
+    insert_anchors = (
+        "    const auto [it, created] = stripe.slots.try_emplace(key);",
+        "    const auto [it, created] = stripe.slots.try_emplace(std::string(key));",
+    )
+    anchor = "    serialize_metric(allocator_metric_);"
+    route_text: str | None = None
+    metrics_text: str | None = None
+    if route.is_file() and metrics.is_file():
+        raw_route = route.read_text()
+        matched_insert = next((a for a in insert_anchors if raw_route.count(a) == 1), None)
+        raw_metrics = metrics.read_text()
+        if matched_insert is not None and raw_metrics.count(anchor) == 1:
+            route_text = _replace(
+                raw_route,
+                matched_insert,
+                """    const auto old_buckets = stripe.slots.bucket_count();
+"""
+                + matched_insert
+                + """
     if (old_buckets > 1 && stripe.slots.bucket_count() > old_buckets) {
         tracker_slot_growth.fetch_add(1, std::memory_order_relaxed);
-    }""")
-    anchor = "    serialize_metric(allocator_metric_);"
-    metrics_text = _replace(metrics.read_text(), anchor, anchor + """
+    }""",
+            )
+            metrics_text = _replace(
+                raw_metrics,
+                anchor,
+                anchor
+                + """
     ss << "tracker_slot_growth_total "
-       << tracker_slot_growth.load(std::memory_order_relaxed) << "\\n";""")
-    with counter.open("x") as out:
-        out.write("#pragma once\n#include <atomic>\ninline std::atomic<unsigned long long> tracker_slot_growth{0};\n")
-    for path, text in ((route, route_text), (metrics, metrics_text)):
-        path.write_text('#include "tracker_slot_growth.h"\n' + text)
+       << tracker_slot_growth.load(std::memory_order_relaxed) << "\\n";""",
+            )
+        else:
+            print(
+                "[timeline] warning: optional slot-growth probe anchor not found; "
+                "building diagnostic replay without growth counter",
+                flush=True,
+            )
+
+    if route_text is not None and metrics_text is not None:
+        with counter.open("x") as out:
+            out.write("#pragma once\n#include <atomic>\ninline std::atomic<unsigned long long> tracker_slot_growth{0};\n")
+        for path, text in ((route, route_text), (metrics, metrics_text)):
+            path.write_text('#include "tracker_slot_growth.h"\n' + text)
     bench.write_text(source)

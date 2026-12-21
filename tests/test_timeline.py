@@ -106,3 +106,38 @@ class TestTimeline(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "source layout"):
                 instrument(root)
             self.assertEqual(bench.read_text(), "unsupported source")
+
+    def test_probe_supports_incremental_node_map_legacy_and_graceful_fallback(self):
+        bench_src = "\n".join([
+            "    const auto started = std::chrono::steady_clock::now();",
+            "put_latencies[clone].push_back(us);",
+            "get_latencies[clone].push_back(us);",
+            "exist_latencies[clone].push_back(us);",
+            "    Json::Value result;",
+        ])
+        metrics_src = "    serialize_metric(allocator_metric_);\n"
+
+        for route_line, expect_growth in (
+            ("    const auto [it, created] = stripe.slots.try_emplace(key);\n", True),
+            ("    const auto [it, created] = stripe.slots.try_emplace(std::string(key));\n", True),
+            ("    // future refactored ObjectRoute without try_emplace\n", False),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bench = root / "mooncake-store/benchmarks/master_trace_bench.cpp"
+                route = root / "mooncake-store/include/metadata/object_route.h"
+                metrics = root / "mooncake-store/src/master_metric_manager.cpp"
+                counter = root / "mooncake-store/include/tracker_slot_growth.h"
+                for p, content in ((bench, bench_src), (route, route_line), (metrics, metrics_src)):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content)
+                instrument(root)
+                self.assertIn("timeline_epoch_us", bench.read_text())
+                if expect_growth:
+                    self.assertTrue(counter.is_file())
+                    self.assertIn("tracker_slot_growth.fetch_add(1", route.read_text())
+                    self.assertIn("tracker_slot_growth_total", metrics.read_text())
+                else:
+                    self.assertFalse(counter.exists())
+                    self.assertEqual(route.read_text(), route_line)
+                    self.assertEqual(metrics.read_text(), metrics_src)
