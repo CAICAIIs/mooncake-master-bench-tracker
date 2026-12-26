@@ -23,6 +23,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import platform
 import shlex
 import shutil
@@ -236,6 +237,103 @@ def host_summary(cfg: dict[str, Any] | None = None) -> str:
     return f"{label} ({cpus} vCPU {cpu_model}, {mem_gib:.0f} GiB RAM)"
 
 
+def _master_malloc_conf(bench_cfg: dict[str, Any] | None) -> str:
+    raw = (bench_cfg or {}).get("master_malloc_conf")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("master_malloc_conf must be a string or null")
+    return raw.strip()
+
+
+def _parse_bracketed_token(text: str) -> str | None:
+    m = re.search(r"\[([^\]]+)\]", text)
+    return m.group(1).strip() if m else None
+
+
+def host_memory_snapshot(
+    master_numa_node: int | None = None,
+    *,
+    sys_root: Path = Path("/sys"),
+    proc_root: Path = Path("/proc"),
+) -> dict[str, Any]:
+    """Collect a lightweight, sanitized host allocator/THP/NUMA snapshot."""
+    snap: dict[str, Any] = {
+        "jemalloc_version": None,
+        "thp_enabled": None,
+        "thp_defrag": None,
+        "master_numa_node": int(master_numa_node) if master_numa_node is not None else None,
+        "node_free_gib": None,
+        "node_order9_plus_gib": None,
+    }
+    for cmd in (["pkg-config", "--modversion", "jemalloc"], ["jemalloc-config", "--version"]):
+        if shutil.which(cmd[0]):
+            try:
+                cp = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                    env=sanitized_subprocess_env(),
+                )
+                if cp.returncode == 0 and cp.stdout.strip():
+                    snap["jemalloc_version"] = cp.stdout.strip().splitlines()[0].strip()
+                    break
+            except (OSError, subprocess.SubprocessError):
+                pass
+    thp_dir = sys_root / "kernel" / "mm" / "transparent_hugepage"
+    for key, fname in (("thp_enabled", "enabled"), ("thp_defrag", "defrag")):
+        try:
+            snap[key] = _parse_bracketed_token(
+                (thp_dir / fname).read_text(encoding="utf-8", errors="replace")
+            )
+        except OSError:
+            pass
+    if master_numa_node is not None and int(master_numa_node) >= 0:
+        node = int(master_numa_node)
+        try:
+            meminfo = (
+                sys_root / "devices" / "system" / "node" / f"node{node}" / "meminfo"
+            ).read_text(encoding="utf-8", errors="replace")
+            for line in meminfo.splitlines():
+                if "MemFree:" in line:
+                    parts = line.split()
+                    idx = parts.index("MemFree:")
+                    if idx + 1 < len(parts):
+                        snap["node_free_gib"] = round(int(parts[idx + 1]) / (1024 * 1024), 1)
+                    break
+        except (OSError, ValueError):
+            pass
+        try:
+            try:
+                page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            except (AttributeError, OSError, ValueError):
+                page_size = 4096
+            buddy = (proc_root / "buddyinfo").read_text(encoding="utf-8", errors="replace")
+            prefix = f"Node {node},"
+            found_zone = False
+            total_bytes = 0
+            for line in buddy.splitlines():
+                if not line.startswith(prefix):
+                    continue
+                m_zone = re.search(r"\bzone\s+(Normal|Movable)\s+(.*)$", line)
+                if not m_zone:
+                    continue
+                counts = [int(x) for x in m_zone.group(2).split()]
+                total_bytes += sum(
+                    cnt * (page_size << order)
+                    for order, cnt in enumerate(counts)
+                    if (page_size << order) >= 2 * 1024 * 1024
+                )
+                found_zone = True
+            if found_zone:
+                snap["node_order9_plus_gib"] = round(total_bytes / (1024**3), 1)
+        except (OSError, ValueError):
+            pass
+    return snap
+
+
 def atomic_write_text(path: Path, content: str) -> None:
     """Atomically replace target file using same-directory temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -406,10 +504,17 @@ def _make_exec_wrapper(
     label: str,
     pid_file: Path | None = None,
     lock_file: Path | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> Path:
+    clean_env: dict[str, str] = {}
+    if env_overrides:
+        for k, v in env_overrides.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                raise ValueError(f"Invalid environment variable name: {k!r}")
+            clean_env[k] = str(v)
     numactl = shutil.which("numactl")
     use_numa = bool(numactl and numa_node is not None)
-    if not use_numa and pid_file is None:
+    if not use_numa and pid_file is None and not clean_env:
         return binary
     node = 0
     if use_numa:
@@ -462,7 +567,8 @@ def _make_exec_wrapper(
             "        pf.write(f'{os.getpid()} {st}\\n' if st else f'{os.getpid()}\\n')\n"
             "        pf.flush()\n"
             "        os.fsync(pf.fileno())\n"
-            f"    os.execv({target_exe!r}, [{target_exe!r}, *{prefix_args!r}, *sys.argv[1:]])\n",
+            + (f"    os.environ.update({clean_env!r})\n" if clean_env else "")
+            + f"    os.execv({target_exe!r}, [{target_exe!r}, *{prefix_args!r}, *sys.argv[1:]])\n",
             encoding="utf-8",
         )
         # Short /bin/sh trampoline avoids OS shebang path-length limits while preserving PID via exec.
@@ -473,9 +579,14 @@ def _make_exec_wrapper(
         wrapper.chmod(0o755)
         return wrapper
 
-    assert numactl is not None
+    export_lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in clean_env.items())
+    if use_numa:
+        assert numactl is not None
+        exec_prefix = f"{shlex.quote(numactl)} --cpunodebind={node} --membind={node} "
+    else:
+        exec_prefix = ""
     wrapper.write_text(
-        f"#!/bin/sh\nexec {shlex.quote(numactl)} --cpunodebind={node} --membind={node} "
+        f"#!/bin/sh\n{export_lines}exec {exec_prefix}"
         f"{shlex.quote(str(binary))} \"$@\"\n",
         encoding="utf-8",
     )
@@ -815,6 +926,8 @@ def run_ab_profile(
     m_numa = bench_cfg.get("master_numa_node")
     b_numa = bench_cfg.get("bench_numa_node")
     assert head_art.bench_bin is not None
+    mconf = _master_malloc_conf(bench_cfg)
+    master_env = {"MALLOC_CONF": mconf} if mconf else None
     base_master = _make_exec_wrapper(
         base_art.master_bin,
         m_numa,
@@ -822,6 +935,7 @@ def run_ab_profile(
         "base-master",
         pid_file=master_pid_file,
         lock_file=master_lock_file,
+        env_overrides=master_env,
     )
     cur_master = _make_exec_wrapper(
         head_art.master_bin,
@@ -830,6 +944,7 @@ def run_ab_profile(
         "cur-master",
         pid_file=master_pid_file,
         lock_file=master_lock_file,
+        env_overrides=master_env,
     )
     bench_exe = _make_exec_wrapper(head_art.bench_bin, b_numa, wrap_dir, "bench")
     expected_master_names = {
@@ -1975,12 +2090,15 @@ def main() -> int:
             f", NUMA pinned (master=node{int(bench_cfg['master_numa_node'])}, "
             f"bench=node{int(bench_cfg['bench_numa_node']) if bench_cfg.get('bench_numa_node') is not None else 'any'})"
         )
+    mconf = _master_malloc_conf(bench_cfg)
+    mconf_note = f", MALLOC_CONF={mconf}" if mconf else ""
     build_summary = (
         f"{head_art.build_type} ({head_art.cxx_flags}), "
         f"jemalloc={'ON' if head_art.jemalloc_linked else 'OFF'} "
-        f"(base={base_art.jemalloc_linked}, cur={head_art.jemalloc_linked}), "
+        f"(base={base_art.jemalloc_linked}, cur={head_art.jemalloc_linked}{mconf_note}), "
         f"rpc_threads={bench_cfg['rpc_threads']}, speed={bench_cfg['speed']}{numa_note}"
     )
+    host_env = host_memory_snapshot(bench_cfg.get("master_numa_node"))
 
     # Build ALL artifacts (history.jsonl, charts, REPORT.md, summary.json, SVG) inside
     # an isolated staging dir FIRST so formal REPO_ROOT files and baseline history are
@@ -2059,6 +2177,8 @@ def main() -> int:
         "all_commits": all_commits,
         "build_summary": build_summary,
         "host_summary": host_summary(cfg),
+        "master_malloc_conf": mconf or None,
+        "host_env": host_env,
         "perf_profile": perf_profile,
         "profiles": profile_summaries,
         "latency_2d": latency_2d_data,

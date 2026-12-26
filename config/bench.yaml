@@ -58,6 +58,10 @@ benchmark:
   speed: 0
   rpc_threads: 64
   eviction_worker_threads: 16
+  # Explicit jemalloc MALLOC_CONF injected ONLY into mooncake_master (never bench or host sysctl).
+  # Compatible with jemalloc 5.2.1+; eliminates 2 MiB THP PMD splits (thp_split_pmd) and moves
+  # dirty_decay madvise off RPC worker threads onto jemalloc background threads.
+  master_malloc_conf: "background_thread:true,thp:never,metadata_thp:auto"
   clone_spread_us: 1000
   rpc_timeout_ms: 60000
   # 200M-key master single-threaded teardown exceeds 15s and hits SIGKILL anyway;
@@ -68,7 +72,9 @@ benchmark:
   # Optional milestone vertical reference lines on trend charts, e.g.:
   #   - date: "2026-12-21"        # or head_short: "abcd1234" / run_id: "..."
   #     label: "PR #6678: TCP RPC pool"
-  trend_annotations: []
+  trend_annotations:
+    - date: "2026-12-26"
+      label: "MALLOC_CONF: bg+thp:never"
   # Keep RPC (21100+) and metrics (22100+) ports strictly below Linux's ephemeral range (32768-60999).
   base_port: 21100
   runs: 3

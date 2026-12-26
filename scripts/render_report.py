@@ -316,6 +316,32 @@ def _latency_2d_section(
     )
 
 
+def _format_host_env(host_env: dict[str, Any] | None) -> str:
+    if not isinstance(host_env, dict):
+        return ""
+    parts: list[str] = []
+    if host_env.get("jemalloc_version"):
+        parts.append(f"jemalloc {host_env['jemalloc_version']}")
+    thp_en = host_env.get("thp_enabled")
+    thp_df = host_env.get("thp_defrag")
+    if thp_en or thp_df:
+        parts.append(f"THP={thp_en or '?'}/{thp_df or '?'}")
+    node = host_env.get("master_numa_node")
+    o9 = host_env.get("node_order9_plus_gib")
+    nf = host_env.get("node_free_gib")
+    if (
+        isinstance(node, int)
+        and not isinstance(node, bool)
+        and isinstance(o9, (int, float))
+        and not isinstance(o9, bool)
+    ):
+        if isinstance(nf, (int, float)) and not isinstance(nf, bool):
+            parts.append(f"node{node} >=2MiB={o9:.1f}/{nf:.1f} GiB")
+        else:
+            parts.append(f"node{node} >=2MiB={o9:.1f} GiB")
+    return ", ".join(parts)
+
+
 def render_daily_comment(
     run_record: dict[str, Any],
     triage_md: str,
@@ -343,7 +369,7 @@ def render_daily_comment(
         f"(`{run_record['total_commits']}` total, **{len(run_record['store_commits'])}** in `mooncake-store/` + `mooncake-common/`)",
         f"- **Run ID**: `{run_record['run_id']}` | **Elapsed**: `{run_record['elapsed_seconds']:.1f}s` | "
         f"**Build**: `{run_record['build_summary']}`",
-        f"- **Host**: `{run_record['host_summary']}` | **Artifacts**: "
+        f"- **Host**: `{run_record['host_summary']}" + (f" ({_format_host_env(run_record.get('host_env'))})" if _format_host_env(run_record.get('host_env')) else "") + "` | **Artifacts**: "
         + (f"[Full Report]({links['report_url']})" if links.get("report_url") else "local")
         + (f" · [Interactive Diff FlameGraph]({links['flamegraph_url']})" if links.get("flamegraph_url") else ""),
         "",
@@ -407,7 +433,7 @@ def render_archive_report(
         f"- **Verdict**: {icon} **{badge}**",
         f"- **Range**: [`{run_record['base_short']} → {run_record['head_short']}`]({compare_url})",
         f"- **Run ID**: `{run_record['run_id']}` | **Timestamp**: `{run_record['timestamp']}` | **Duration**: `{run_record['elapsed_seconds']:.1f}s`",
-        f"- **Build & Runtime**: `{run_record['build_summary']}` | `{run_record['host_summary']}`",
+        f"- **Build & Runtime**: `{run_record['build_summary']}` | `{run_record['host_summary']}" + (f" ({_format_host_env(run_record.get('host_env'))})" if _format_host_env(run_record.get('host_env')) else "") + "`",
         "",
         "## 1. Triage & Engineering Analysis",
         "",
@@ -512,7 +538,7 @@ def render_tracking_issue_body(
         "### Benchmark Methodology",
         f"- **Scale**: {scale_summary}",
         f"- **Build**: `{latest_run['build_summary']}`",
-        f"- **Host**: `{latest_run['host_summary']}`",
+        f"- **Host**: `{latest_run['host_summary']}" + (f" ({_format_host_env(latest_run.get('host_env'))})" if _format_host_env(latest_run.get('host_env')) else "") + "`",
         f"- **Gate**: Noise-aware interleaved A/B (`runs={runs_per_profile}` per profile); confirmed regressions trigger independent re-verification and bounded `git bisect` across `mooncake-store/` commits.",
         "- **Issue Hygiene**: Scheduled reports are posted as comments below this rolling monthly issue; standalone alert issues are opened only on confirmed regressions.",
         "",

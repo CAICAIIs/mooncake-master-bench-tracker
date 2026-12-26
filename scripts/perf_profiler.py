@@ -465,6 +465,13 @@ def run_observed_pass(
         master_cmd = [numactl, f"--cpunodebind={int(m_numa)}", f"--membind={int(m_numa)}", *master_cmd]
 
     env = sanitized_subprocess_env()
+    raw_malloc_conf = bench_cfg.get("master_malloc_conf")
+    if raw_malloc_conf is not None:
+        if not isinstance(raw_malloc_conf, str):
+            raise ValueError("master_malloc_conf must be a string or null")
+        malloc_conf = raw_malloc_conf.strip()
+        if malloc_conf:
+            env["MALLOC_CONF"] = malloc_conf
     if sampler_so is not None and sampler_so.is_file():
         sampler_dir.mkdir(parents=True, exist_ok=True)
         for stale in ("done.marker", "done.marker.tmp", "samples.bin", "maps.txt"):

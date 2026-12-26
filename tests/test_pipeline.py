@@ -54,6 +54,7 @@ from scripts.render_report import (
 from scripts.run_daily import (
     _defer_termination_signals,
     _make_exec_wrapper,
+    host_memory_snapshot,
     _paired_p99,
     _pgrp_alive,
     _pid_alive,
@@ -2061,6 +2062,163 @@ class TestPipeline(unittest.TestCase):
                 _replay_pending_notifications(qpath, {"tracker": {"repo": "o/r"}}, "tok")
             left = _load_pending_notifications(qpath)
             self.assertEqual([x["tracker_sha"] for x in left], ["bbb"])
+
+
+    def test_master_malloc_conf_and_host_memory_snapshot(self) -> None:
+        mconf = "background_thread:true,thp:never,metadata_thp:auto"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            echo_env = tmp / "echo_env.py"
+            echo_env.write_text(
+                "#!/usr/bin/env python3\nimport os\nprint(os.environ.get('MALLOC_CONF', ''))\n",
+                encoding="utf-8",
+            )
+            echo_env.chmod(0o755)
+
+            # 1) _make_exec_wrapper injects env_overrides in both pid_file (.py) and shell modes
+            pid_file = tmp / "m.pids"
+            lock_file = tmp / "m.lock"
+            lock_file.write_text("1", encoding="utf-8")
+            py_wrap = _make_exec_wrapper(
+                echo_env,
+                None,
+                tmp / "w1",
+                "cur-master",
+                pid_file=pid_file,
+                lock_file=lock_file,
+                env_overrides={"MALLOC_CONF": mconf},
+            )
+            cp_py = subprocess.run([str(py_wrap)], capture_output=True, text=True, check=True)
+            self.assertEqual(cp_py.stdout.strip(), mconf)
+
+            sh_wrap = _make_exec_wrapper(
+                echo_env,
+                None,
+                tmp / "w2",
+                "cur-master-sh",
+                env_overrides={"MALLOC_CONF": mconf},
+            )
+            cp_sh = subprocess.run([str(sh_wrap)], capture_output=True, text=True, check=True)
+            self.assertEqual(cp_sh.stdout.strip(), mconf)
+
+            # Wrapper without env_overrides does not leak MALLOC_CONF
+            clean_wrap = _make_exec_wrapper(echo_env, None, tmp / "w3", "bench")
+            cp_clean = subprocess.run(
+                [str(clean_wrap)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=sanitized_subprocess_env(),
+            )
+            self.assertEqual(cp_clean.stdout.strip(), "")
+
+            with self.assertRaises(ValueError):
+                _make_exec_wrapper(echo_env, None, tmp / "w4", "bad", env_overrides={"BAD;KEY": "1"})
+
+            # 2) host_memory_snapshot parses THP, buddyinfo order>=9, and NUMA meminfo
+            sys_root = tmp / "sys"
+            proc_root = tmp / "proc"
+            thp_dir = sys_root / "kernel" / "mm" / "transparent_hugepage"
+            thp_dir.mkdir(parents=True)
+            (thp_dir / "enabled").write_text("[always] madvise never\n", encoding="utf-8")
+            (thp_dir / "defrag").write_text("always defer [madvise] never\n", encoding="utf-8")
+            n0_dir = sys_root / "devices" / "system" / "node" / "node0"
+            n0_dir.mkdir(parents=True)
+            (n0_dir / "meminfo").write_text("Node 0 MemFree:       10485760 kB\n", encoding="utf-8")
+            proc_root.mkdir(parents=True)
+            # order 9 = 512 * 2MiB = 1.0 GiB, order 10 = 512 * 4MiB = 2.0 GiB -> 3.0 GiB
+            (proc_root / "buddyinfo").write_text(
+                "Node 0, zone   Normal 1 2 3 4 5 6 7 8 9 512 512\n",
+                encoding="utf-8",
+            )
+            snap = host_memory_snapshot(0, sys_root=sys_root, proc_root=proc_root)
+            self.assertEqual(snap["thp_enabled"], "always")
+            self.assertEqual(snap["thp_defrag"], "madvise")
+            self.assertEqual(snap["master_numa_node"], 0)
+            self.assertEqual(snap["node_free_gib"], 10.0)
+            self.assertEqual(snap["node_order9_plus_gib"], 3.0)
+
+            # Graceful fallback when sysfs/procfs paths do not exist
+            empty_snap = host_memory_snapshot(0, sys_root=tmp / "missing_sys", proc_root=tmp / "missing_proc")
+            self.assertIsNone(empty_snap["thp_enabled"])
+            self.assertIsNone(empty_snap["node_order9_plus_gib"])
+
+            # 3) render_report includes host_env concisely and handles missing host_env
+            rec = _sample_run()
+            rec["host_env"] = {
+                "jemalloc_version": "5.2.1_0",
+                "thp_enabled": "always",
+                "thp_defrag": "madvise",
+                "master_numa_node": 0,
+                "node_free_gib": 580.0,
+                "node_order9_plus_gib": 276.1,
+            }
+            comment = render_daily_comment(rec, "triage", None, {})
+            self.assertIn("jemalloc 5.2.1_0, THP=always/madvise, node0 >=2MiB=276.1/580.0 GiB", comment)
+            full_md = render_archive_report(rec, "triage", None, {}, None)
+            self.assertIn("jemalloc 5.2.1_0, THP=always/madvise, node0 >=2MiB=276.1/580.0 GiB", full_md)
+
+            # 4) run_observed_pass injects MALLOC_CONF only into master process, never bench
+            from scripts.perf_profiler import run_observed_pass
+            master_seen = tmp / "master_env.txt"
+            bench_seen = tmp / "bench_env.txt"
+            fake_master = tmp / "fake_master.py"
+            fake_master.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, time\n"
+                f"tmp_p = {str(master_seen)!r} + '.tmp'\n"
+                "with open(tmp_p, 'w') as fh:\n"
+                "    fh.write(os.environ.get('MALLOC_CONF', ''))\n"
+                f"os.replace(tmp_p, {str(master_seen)!r})\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_master.chmod(0o755)
+            fake_bench = tmp / "fake_bench.py"
+            fake_bench.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys, time\n"
+                f"open({str(bench_seen)!r}, 'w').write(os.environ.get('MALLOC_CONF', ''))\n"
+                f"deadline = time.monotonic() + 5.0\n"
+                f"while not os.path.exists({str(master_seen)!r}) and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "rf = [a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--result_file=')][0]\n"
+                "open(rf, 'w').write(json.dumps({'ops_per_second': 100.0}))\n",
+                encoding="utf-8",
+            )
+            fake_bench.chmod(0o755)
+            prof_cfg = {
+                "name": "fast25-toolagent",
+                "amplify": 2,
+                "segment_bytes": 1024,
+                "eviction_high_watermark_ratio": 0.8,
+                "allow_eviction": True,
+            }
+            bench_cfg = {
+                "seed": 42,
+                "speed": 0,
+                "rpc_threads": 2,
+                "eviction_worker_threads": 1,
+                "clone_spread_us": 0,
+                "rpc_timeout_ms": 1000,
+                "master_numa_node": None,
+                "bench_numa_node": None,
+                "master_malloc_conf": mconf,
+                "stop_timeout_sec": 1,
+            }
+            with mock.patch("scripts.perf_profiler._wait_ready", return_value=None):
+                run_observed_pass(
+                    master_bin=fake_master,
+                    bench_bin=fake_bench,
+                    profile_dir=tmp,
+                    profile_cfg=prof_cfg,
+                    bench_cfg=bench_cfg,
+                    out_dir=tmp / "obs",
+                    rpc_port=51290,
+                    metrics_port=52290,
+                )
+            self.assertEqual(master_seen.read_text(encoding="utf-8"), mconf)
+            self.assertEqual(bench_seen.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":
